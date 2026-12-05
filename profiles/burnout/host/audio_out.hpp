@@ -24,6 +24,12 @@ void stop();
 void submit(std::uint32_t channel, const std::int16_t *samples, std::uint32_t frames, bool stereo, std::uint32_t left,
             std::uint32_t right);
 
+// A host-side channel past the PSP's eight: the launch music (launch_music.cpp).
+constexpr std::uint32_t kLaunchChannel = 8u;
+
+// Frames waiting in `channel`'s queue (0 when sound is off).
+[[nodiscard]] std::uint32_t queued(std::uint32_t channel);
+
 // How fast the game should feed `channel`, as a factor on the virtual time
 // one output call lasts: below 1 when the channel's queue runs low (the game
 // runs slower than real time), above 1 when it is well ahead. Always 1 when

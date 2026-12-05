@@ -19,6 +19,7 @@
 #include "core_load.hpp"
 #include "audio_out.hpp"
 #include "trax.hpp"
+#include "launch_music.hpp"
 #include "music.hpp"
 #include "sas_worker.hpp"
 #include "burnout_run.hpp"
@@ -867,6 +868,8 @@ int main() {
             if (burnout::audio::start(sound_core, {}, sound_error)) {
                 // Music: the tracks converted by tools/convert_music.py.
                 const int tracks = burnout::music::set_dir(std::string(kRoot) + "music_ima");
+                // Launch music: the player's MP3 (ux0:data/burnout/musique_lancement.mp3), until the game's music starts.
+                burnout::launch_music::start(std::string(kRoot) + "musique_lancement.mp3");
                 // SAS mixing: on the emulation thread by default. The game
                 // reads the voices' state right after each grain, so a mixer
                 // thread never overlapped it and its queue and wake-ups cost

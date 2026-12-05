@@ -24,6 +24,7 @@
 #include "movie.hpp"
 #include "trax.hpp"
 #include "music.hpp"
+#include "launch_music.hpp"
 #include "overlay.hpp"
 #include "paints.hpp"
 #include "texture_pack.hpp"
@@ -506,6 +507,8 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "[pc] sound off (settings.ini)\n");
         } else if (burnout::audio::start_output(sound_error)) {
             const int tracks = burnout::music::set_dir(g_root + "music_ima");
+            // Launch music: the player's MP3 (musique_lancement.mp3 next to the game), until the game's music starts.
+            burnout::launch_music::start(g_exe_dir + "musique_lancement.mp3");
             std::fprintf(stderr, "[pc] sound on, %d music tracks\n", tracks);
         } else {
             std::fprintf(stderr, "[pc] sound unavailable: %s\n", sound_error.c_str());

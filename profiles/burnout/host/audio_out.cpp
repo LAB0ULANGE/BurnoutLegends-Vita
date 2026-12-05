@@ -27,7 +27,7 @@ namespace burnout::audio {
 
 namespace {
 
-constexpr std::uint32_t kChannels = 8u;
+constexpr std::uint32_t kChannels = 9u;  // the PSP's 8, then the launch music (kLaunchChannel)
 constexpr std::uint32_t kGrain = 512u;               // frames per host output call
 constexpr std::uint32_t kCapacity = 16384u;          // frames per channel FIFO (~370 ms)
 constexpr std::uint32_t kPrebuffer = 2048u;          // frames queued before a channel plays (~45 ms)
@@ -242,6 +242,12 @@ double pace(std::uint32_t channel) {
     std::lock_guard lock(g_mutex);
     const double fill = static_cast<double>(g_fifos[channel].count) / static_cast<double>(kTarget);
     return std::clamp(fill, 0.25, 1.5);
+}
+
+std::uint32_t queued(std::uint32_t channel) {
+    if (!g_enabled || channel >= kChannels) return 0u;
+    std::lock_guard lock(g_mutex);
+    return g_fifos[channel].count;
 }
 
 Counters counters() {

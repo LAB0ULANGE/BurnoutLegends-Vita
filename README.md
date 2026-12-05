@@ -81,6 +81,18 @@ is announced at the end of the race, like the game's own unlocks.
 - **MP3 only.** Other formats (AAC or M4A files renamed to `.mp3`, for example)
   are skipped. Convert them to MP3 first.
 
+### Launch music
+
+A song of your choice when the game starts (the Burnout Paradise theme from your
+own copy, for example):
+
+1. Copy an **MP3** file to `ux0:data/burnout/musique_lancement.mp3`.
+2. Start the game: the song plays as soon as the sound is up, then fades out when
+   the game starts its own music (EA GAMES TRAX). A shorter song just stops at its
+   end.
+
+Delete the file to get the original start back. No audio file ships with the port.
+
 ## Supported game versions
 
 | Region | Disc | Decrypted `EBOOT.BIN` SHA-256 |

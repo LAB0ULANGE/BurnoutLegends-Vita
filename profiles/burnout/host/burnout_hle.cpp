@@ -20,6 +20,7 @@
 #include "audio_out.hpp"
 #include "burnout_bench.hpp"
 #include "music.hpp"
+#include "launch_music.hpp"
 #include "trax.hpp"
 #include "sas_core.hpp"
 #include "sas_worker.hpp"
@@ -2481,6 +2482,7 @@ void install_audio(Runtime &rt) {
         music::close(stream.track);
         stream = AtracStream{arg(ctx, 0)};
         if (audio::enabled()) stream.track = music::open(r.memory().raw_pointer(arg(ctx, 0), 8u), 8u);
+        if (stream.track >= 0) launch_music::fade_out();  // the game's own music takes over
         ret(ctx, static_cast<std::uint32_t>(id));
     });
     reg(rt, atrac, 0x61EB33F5u, [streams](Runtime &, AllegrexContext &ctx) {  // ReleaseAtracID

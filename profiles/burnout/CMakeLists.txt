@@ -49,6 +49,7 @@ set(BURNOUT_HOST_SOURCES
     host/sas_core.cpp
     host/sas_worker.cpp
     host/music.cpp
+    host/launch_music.cpp
     host/trax.cpp
     host/core_load.cpp
     host/movie.cpp

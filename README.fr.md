@@ -81,6 +81,19 @@ les déblocages du jeu.
 - **MP3 uniquement.** Les autres formats sont ignorés, par exemple un AAC ou un M4A
   renommé en `.mp3`. Convertissez-les d'abord en MP3.
 
+### Musique de lancement
+
+Une musique de votre choix au démarrage du jeu (par exemple le thème de Burnout
+Paradise, tiré de votre propre exemplaire) :
+
+1. Copiez un fichier **MP3** sous le nom `ux0:data/burnout/musique_lancement.mp3`.
+2. Lancez le jeu : la musique démarre dès que le son est prêt, puis s'efface en
+   fondu quand le jeu lance sa propre musique (EA GAMES TRAX). Si le morceau est
+   plus court, il s'arrête simplement à la fin.
+
+Supprimez le fichier pour retrouver le démarrage d'origine. Aucun fichier audio
+n'est fourni avec le portage.
+
 ## Versions du jeu prises en charge
 
 | Région | Disque | SHA-256 de l'`EBOOT.BIN` déchiffré |
