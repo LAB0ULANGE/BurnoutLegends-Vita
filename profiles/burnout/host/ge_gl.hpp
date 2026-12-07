@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include "psprecomp/guest_memory.hpp"
 
 #include <cstdint>
@@ -96,6 +97,7 @@ void set_stencil_ab(bool enabled);
 void set_gpu_probe(bool enabled);
 // Foliage (cut-out, mostly green scenery textures: trees, bushes) is not drawn.
 void set_no_trees(bool enabled);
+void set_foliage_probe(bool enabled);
 // gl-72: cut-outs drawn depth-only with discard, then in colour at EQUAL depth without it.
 void set_cutout_prepass(bool enabled);
 // gl-74 test: draws past this many in a frame are dropped (0: none).
@@ -124,14 +126,24 @@ void finish();
 // 6-10 draw (state, texture, state, attributes, glDrawElements), 11 present,
 // 12 waiting for work, 13 block transfer.
 extern volatile std::uint32_t phase;
+// gxm57: 32 while the decode thread is in a car record (the sampler adds it).
+extern volatile std::uint32_t phase_car;
 // Same for the emulation thread: 0 game code, 1 ge_scan, 2 render hook,
 // 3 PRIM index snapshot, 4 vertex snapshot, 5 palette snapshot, 6 block
 // transfer snapshot, 7 waiting for the worker.
 extern volatile std::uint32_t emulation_phase;
+extern volatile std::uint32_t gl_phase;  // gxm71: GL thread phase, sampled
 // File reads on the emulation thread (sceIoRead*), for the pacing trace.
 extern double io_read_ms, io_read_max_ms;
+// gxm105: set by the flip thread while flips run at 60 a second (a flip under 20 ms
+// in the last 8): the hitch probes then look at the bursts LB sees in races, not the 30 fps menus.
+extern std::atomic<bool> hitch_armed;
+// gxm106: a track's data has been opened (the variant_why lines start there, not in the menus).
+extern std::atomic<bool> race_opened;
 // One line in the log, flushed at once (bring-up on the Vita).
 void trace(const char *message);
+double flush_total_ms();
+std::uint64_t flush_batches();
 // FXAA on the race frames (menus, drawn in 2D only, are left sharp).
 void set_antialias(bool enabled);
 void set_trilinear(bool enabled);
@@ -170,15 +182,43 @@ extern SnapshotState g_scan;
 struct GuestShadow {
     std::uint32_t lo{}, hi{};
     const std::uint8_t *data{};
+    // tex116: parts of [lo, hi) not copied (the unused tails of the data
+    // blocks the list jumps over): read from guest memory, counted.
+    const std::uint32_t *holes{};  // pairs [from, to), ascending
+    std::uint32_t hole_count{};
 };
 extern GuestShadow g_shadow;
+extern std::uint64_t g_shadow_hole_reads;  // reads that fell in a hole (should stay 0)
 // Reads of a walk with a copy that went to memory the game rewrites (outside
 // the copy and outside 0x08800000-0x09BFFFFF): the copy did not cover them.
 extern std::uint64_t g_shadow_misses;
+extern bool g_shadow_check;  // tex113 measure
+extern std::uint64_t g_shadow_check_reads, g_shadow_check_bytes, g_shadow_diff_reads, g_shadow_diff_bytes;
+void shadow_check(const psprecomp::GuestMemory &memory, std::uint32_t address, const std::uint8_t *copy, std::size_t size);
+// gxm75 (frame_packet.hpp): the vertices of the packet entry the front end is
+// forwarding, at guest addresses 0x0B000000 + offset (front end thread only).
+extern const std::uint8_t *g_packet_vertices;
+extern std::uint32_t g_packet_vertex_bytes;
 inline const std::uint8_t *shadowed(const psprecomp::GuestMemory &memory, std::uint32_t address, std::size_t size) {
     const std::uint32_t a = address & 0x0FFFFFFFu;
+    if (g_packet_vertices != nullptr && a >= 0x0B000000u && a - 0x0B000000u <= g_packet_vertex_bytes &&
+        size <= g_packet_vertex_bytes - (a - 0x0B000000u))
+        return g_packet_vertices + (a - 0x0B000000u);
     if (g_shadow.data != nullptr) {
-        if (a >= g_shadow.lo && a + size <= g_shadow.hi) return g_shadow.data + (a - g_shadow.lo);
+        if (a >= g_shadow.lo && a + size <= g_shadow.hi) {
+            // tex113 measure (rewrite_timing.txt): did the game already
+            // rewrite what the walk reads from the copy?
+            if (g_shadow_check) shadow_check(memory, a, g_shadow.data + (a - g_shadow.lo), size);
+            for (std::uint32_t h = 0; h < g_shadow.hole_count; ++h) {
+                const std::uint32_t from = g_shadow.holes[2u * h], to = g_shadow.holes[2u * h + 1u];
+                if (a < to && a + size > from) {
+                    ++g_shadow_hole_reads;
+                    return memory.raw_pointer(address, size);
+                }
+                if (from >= a + size) break;
+            }
+            return g_shadow.data + (a - g_shadow.lo);
+        }
         if (a < 0x08800000u || a >= 0x09C00000u) ++g_shadow_misses;
     }
     return memory.raw_pointer(address, size);
@@ -203,6 +243,19 @@ bool records_desynced() noexcept;
 void ge_run(psprecomp::GuestMemory &memory, const std::uint32_t *words, std::uint32_t count, std::uint32_t base,
             std::uint32_t offset, std::uint32_t address, const Snapshot &snapshot, const std::uint32_t *records,
             std::size_t &next_record);
+// The runs of one call of a cached static sub-list: replayed from a template
+// when it can be (see ge_gl.cpp).
+struct StaticSegment {
+    const std::uint32_t *words;
+    std::uint32_t count, base, offset, address;
+};
+void ge_run_static(psprecomp::GuestMemory &memory, const StaticSegment *segments, std::size_t segment_count,
+                   const Snapshot &snapshot, const std::uint32_t *records, std::size_t &next_record);
+std::string template_report();
+// Native track sections (rendu natif, etape 3): the worker passes whole calls when on.
+bool native_track_grouping();
+std::string native_track_report();
+std::uint64_t frame_count();  // decode thread's frames so far (A/B windows)
 // Worker side of the same rule: whether the PRIM `word` about to be decoded
 // has a record (non-indexed PRIMs of static vertices have none, they are read
 // in place).

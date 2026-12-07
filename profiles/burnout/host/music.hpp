@@ -26,4 +26,11 @@ void close(int handle);
 // rest of `out` is silence).
 bool decode(int handle, std::int16_t *out, std::uint32_t frames, std::int32_t &loops);
 
+// The track's length in stereo frames (an added MP3: estimated from its
+// header; 0 when unknown).
+[[nodiscard]] std::uint32_t total_frames(int handle);
+
+// PC check of the decode thread (see music.cpp).
+int selftest(const std::string &path);
+
 } // namespace burnout::music

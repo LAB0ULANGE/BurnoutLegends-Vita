@@ -55,6 +55,11 @@ struct BenchOptions {
     // virtual vblanks never run ahead of real time, and a quit request.
     std::function<std::uint32_t()> live_buttons;
     std::function<std::uint32_t()> live_analog;  // x | y << 8, 128 = centre
+    // Test races driven on the Vita (2026-11-24): CROSS held from 20 s after
+    // the race data loads (the event intro's button, then the throttle).
+    bool hold_cross_in_race{};
+    // Called at each pad read once the race data has loaded, with the vblanks since.
+    std::function<void(std::uint64_t)> race_tick;
     bool realtime{};
     // Walk the display lists on another core (ge_front_start).
     bool async_ge{};

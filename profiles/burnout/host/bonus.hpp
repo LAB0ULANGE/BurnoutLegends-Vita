@@ -17,6 +17,7 @@ struct State {
     std::array<std::uint64_t, 2> unlocked{};  // bit i = filters::all()[i] unlocked
     bool antialias{false};                 // FXAA in races
     int paint{-1};                         // the extra car paint chosen (paints.hpp), -1: the game's colours
+    int laps{3};                           // Single Event > Race laps (bonus_menu's LAPS row), 1-9
 
     bool operator==(const State &) const = default;
 };

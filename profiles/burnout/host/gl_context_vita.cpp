@@ -7,6 +7,11 @@
 
 #include <psp2/kernel/sysmem.h>
 
+#if defined(BURNOUT_OWN_GXM)
+#include "gxm_backend.hpp"
+namespace gxm = burnout::gxm;
+#endif
+
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -20,6 +25,38 @@ bool g_large_rings = true;  // GXM command rings enlarged (the THUG Vita port's 
 void set_large_rings(bool large) { g_large_rings = large; }
 void set_fbo_scenes(int scenes) { g_fbo_scenes = scenes; }
 
+#if defined(BURNOUT_OWN_GXM)
+// Own GXM renderer (eboot_gxm, step 4): no vitaGL; the GL subset of
+// gxm_gl.cpp on our GXM base. Heaps sized as vitaGL's pools were.
+bool create_context(std::string &error) {
+    SceKernelFreeMemorySizeInfo info{};
+    info.size = sizeof(info);
+    sceKernelGetFreeMemorySize(&info);
+    constexpr int kMiB = 1024 * 1024;
+    gxm::Sizes sizes;
+    sizes.lpddr = static_cast<std::size_t>(std::clamp(info.size_user - 8 * kMiB, 24 * kMiB, 48 * kMiB));
+    sizes.display_depth = false;  // gxm_gl.cpp's (with the scissor mask)
+    sizes.display_scenes = 8u;
+    if (g_param_buffer_mib > 0) sizes.parameter_buffer = static_cast<std::size_t>(g_param_buffer_mib) * kMiB;
+    if (!g_large_rings) {
+        sizes.vertex_ring = 2u * kMiB;
+        sizes.fragment_ring = 512u * 1024u;
+        sizes.vdm_ring = 128u * 1024u;
+    }
+    char detail[160];
+    std::snprintf(detail, sizeof(detail), "own GXM: free user %d KiB, cdram %d KiB; main memory heap %u KiB", info.size_user / 1024,
+                  info.size_cdram / 1024, static_cast<unsigned>(sizes.lpddr / 1024u));
+    trace(detail);
+    if (!gxm::gl_initialize(sizes, static_cast<unsigned>(g_fbo_scenes), error)) return false;
+    trace(gxm::memory_report().c_str());
+    return true;
+}
+
+void swap_buffers() { gxm::gl_swap(burnout::save_dialog::drawing()); }
+
+std::string memory_report() { return gxm::memory_report() + "; " + gxm::gl_report(); }
+
+#else
 bool create_context(std::string &error) {
     // The guest heap is reserved at startup, so size each vitaGL pool from
     // what is actually left instead of letting vglInitExtended guess.
@@ -103,5 +140,6 @@ std::string memory_report() {
                   static_cast<unsigned>(vglMemFree(VGL_MEM_PHYCONT) / 1024u));
     return text;
 }
+#endif
 
 } // namespace burnout::gl

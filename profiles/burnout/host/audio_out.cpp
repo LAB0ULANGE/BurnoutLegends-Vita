@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <vector>
 
@@ -221,20 +222,36 @@ void submit(std::uint32_t channel, const std::int16_t *samples, std::uint32_t fr
         std::fwrite(out.data(), sizeof(std::int16_t), out.size(), file);
         return;
     }
+    // gxm5: scaled outside the lock (the output thread mixes under it), then
+    // copied into the ring in at most two pieces.
+    // One buffer per channel (each channel is fed by one thread; no
+    // thread_local: unreliable on the Vita, see sas_core.cpp).
+    static std::array<std::vector<std::int16_t>, kChannels> buffers;
+    std::vector<std::int16_t> &scaled = buffers[channel];
+    frames = std::min(frames, kCapacity);
+    scaled.resize(static_cast<std::size_t>(frames) * 2u);
+    if (stereo && left == 0x8000u && right == 0x8000u) {
+        std::memcpy(scaled.data(), samples, static_cast<std::size_t>(frames) * 4u);  // unity: (x * 0x8000) >> 15 == x
+    } else {
+        for (std::uint32_t i = 0; i < frames; ++i) {
+            scaled[i * 2u] = scale(samples[stereo ? i * 2u : i], left);
+            scaled[i * 2u + 1u] = scale(samples[stereo ? i * 2u + 1u : i], right);
+        }
+    }
     std::lock_guard lock(g_mutex);
     Fifo &fifo = g_fifos[channel];
     g_counters.submitted_frames += frames;
-    for (std::uint32_t i = 0; i < frames; ++i) {
-        if (fifo.count == kCapacity) {  // the output fell behind: drop the oldest
-            fifo.read = (fifo.read + 1u) % kCapacity;
-            --fifo.count;
-            ++g_counters.dropped_frames;
-        }
-        const std::uint32_t at = (fifo.read + fifo.count) % kCapacity;
-        fifo.samples[at * 2u] = scale(samples[stereo ? i * 2u : i], left);
-        fifo.samples[at * 2u + 1u] = scale(samples[stereo ? i * 2u + 1u : i], right);
-        ++fifo.count;
+    if (fifo.count + frames > kCapacity) {  // the output fell behind: drop the oldest
+        const std::uint32_t drop = fifo.count + frames - kCapacity;
+        fifo.read = (fifo.read + drop) % kCapacity;
+        fifo.count -= drop;
+        g_counters.dropped_frames += drop;
     }
+    const std::uint32_t at = (fifo.read + fifo.count) % kCapacity;
+    const std::uint32_t first = std::min(frames, kCapacity - at);
+    std::memcpy(fifo.samples.data() + at * 2u, scaled.data(), static_cast<std::size_t>(first) * 4u);
+    if (first < frames) std::memcpy(fifo.samples.data(), scaled.data() + first * 2u, static_cast<std::size_t>(frames - first) * 4u);
+    fifo.count += frames;
 }
 
 double pace(std::uint32_t channel) {

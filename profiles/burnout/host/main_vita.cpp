@@ -21,6 +21,7 @@
 #include "trax.hpp"
 #include "music.hpp"
 #include "sas_worker.hpp"
+#include "system_core.hpp"
 #include "burnout_run.hpp"
 #include "perf_counters.hpp"
 #if defined(BURNOUT_VITA_GL)
@@ -39,6 +40,7 @@
 #include <psp2/kernel/processmgr.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
+#include <pthread.h>
 #include <psp2/power.h>
 
 #include <algorithm>
@@ -54,6 +56,82 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <cstdio>
+
+// File removal: on the Vita straight to sceIoRemove (newlib's remove() made
+// the linker add a Thumb veneer to the import that vita-elf-create crashed
+// on, 2026-11-15).
+#if defined(__vita__)
+#include <psp2/io/fcntl.h>
+static inline int burnout_remove_file(const char *path) { return sceIoRemove(path); }
+#else
+static inline int burnout_remove_file(const char *path) { return std::remove(path); }
+#endif
+
+#if defined(__vita__)
+// gxm5: one pad read serves the buttons, the stick and the quit check of the
+// same moment (three system calls a frame on the game's core before).
+static SceCtrlData pad_state() {
+    static SceCtrlData pad{};
+    static SceUInt64 read_at = 0u;
+    const SceUInt64 now = sceKernelGetProcessTimeWide();
+    if (read_at == 0u || now - read_at > 2000u) {
+        sceCtrlPeekBufferPositive(0, &pad, 1);
+        read_at = now;
+    }
+    return pad;
+}
+#endif
+
+#if defined(BURNOUT_PGO_GENERATE)
+// Profile-guided build, training run (2026-11-24): the generated units are
+// compiled with -fprofile-generate -fprofile-info-section=gcov_info, so
+// libgcov writes nothing by itself; after two minutes of race the counters
+// go to ux0:data/pgo/NNNN.gcda, with names.txt giving each file's original
+// (PC object) name for the -fprofile-use build.
+struct gcov_info;
+extern "C" {
+void __gcov_info_to_gcda(const gcov_info *info, void (*filename_fn)(const char *, void *),
+                         void (*dump_fn)(const void *, unsigned, void *), void *(*allocate_fn)(unsigned, void *), void *arg);
+extern const gcov_info *const __start_gcov_info[];
+extern const gcov_info *const __stop_gcov_info[];
+}
+namespace {
+struct PgoDump {
+    std::FILE *names{};
+    std::FILE *out{};
+    unsigned index{};
+};
+void pgo_filename(const char *name, void *arg) {
+    PgoDump &d = *static_cast<PgoDump *>(arg);
+    char path[64];
+    std::snprintf(path, sizeof(path), "ux0:data/pgo/%04u.gcda", d.index);
+    d.out = std::fopen(path, "wb");
+    std::fprintf(d.names, "%04u %s\n", d.index, name);
+    ++d.index;
+}
+void pgo_write(const void *data, unsigned size, void *arg) {
+    PgoDump &d = *static_cast<PgoDump *>(arg);
+    if (d.out != nullptr) std::fwrite(data, 1u, size, d.out);
+}
+void *pgo_allocate(unsigned size, void *) { return std::malloc(size); }
+void pgo_dump() {
+    sceIoMkdir("ux0:data/pgo", 0777);
+    PgoDump d;
+    d.names = std::fopen("ux0:data/pgo/names.txt", "w");
+    if (d.names == nullptr) return;
+    for (const gcov_info *const *info = __start_gcov_info; info != __stop_gcov_info; ++info) {
+        if (*info == nullptr) continue;
+        __gcov_info_to_gcda(*info, pgo_filename, pgo_write, pgo_allocate, &d);
+        if (d.out != nullptr) std::fclose(d.out);
+        d.out = nullptr;
+    }
+    std::fclose(d.names);
+    std::fprintf(stderr, "[pgo] counters of %u units written to ux0:data/pgo\n", d.index);
+}
+}  // namespace
+#endif
+
 
 extern "C" {
 // Runtime state is heap-allocated (32 MiB guest RAM plus dispatch tables); the
@@ -73,10 +151,11 @@ __attribute__((used)) const unsigned char burnout_text_pad[0x36ff4 + 0x2b4] = {1
 // Headless bench (burnout-bench.vpk): its own size (0x187f890 without the extra 0x870).
 __attribute__((used)) const unsigned char burnout_text_pad[0x36ff4 + 0x870] = {1};
 #elif defined(PERF_COUNTERS)
-__attribute__((used)) const unsigned char burnout_text_pad[0x36ff4] = {1};
+// +0xa00 (tex66, native sphere test: the segment ended at 0x678 in its page).
+__attribute__((used)) const unsigned char burnout_text_pad[0x36ff4 + 0x2684] = {1};  // +0x2684: gxm154c (0x1bc4 since gxm69) (passe_piste matrix blocks; 0x14c4 since gxm22, 0xa00 before)
 #else
 // Players' build (no counters, out/vita-rel): its own size.
-constexpr unsigned kReleaseTextPad = 0x2134;  // adjusted until vita-elf-create succeeds
+constexpr unsigned kReleaseTextPad = 0x3718;  // adjusted until vita-elf-create succeeds (0x2134 until gxm155, 0x2D34 until gxm157)
 __attribute__((used)) const unsigned char burnout_text_pad[0x36ff4 + kReleaseTextPad] = {1};
 #endif
 unsigned int sceUserMainThreadStackSize = 8 * 1024 * 1024;
@@ -112,16 +191,20 @@ bool g_perf_no_fxaa{};  // PERF builds: ux0:data/burnout/no_fxaa.txt (GPU load t
 // letter each, its own log): 'a' larger GXM rings; 'b' + compiled shaders
 // kept on the memory card; 'c' + static geometry hashed once in 4 frames.
 constexpr char kOptimisations = 'b';  // (c tried 2026-11-13: no gain at 60, scenery flickers: rejected)
-#if defined(BURNOUT_VITA_PROFILE)
+#if defined(BURNOUT_VITA_PROFILE) && !defined(PERF_COUNTERS)
 // Measuring build (own bubble): samples the game code's blocks during 60 s of race.
 constexpr const char *kBuild = "0.0.81-mesure";
 #elif defined(PERF_COUNTERS)
 // Per-frame counters (BRIEF_PERF_60FPS.md): ux0:data/burnout-perf.log.
 // kPerfForce480: the 480x272 preset without holding L (the player asked for a build that starts in it).
 constexpr bool kPerfForce480 = false;
-constexpr const char *kBuild = kPerfForce480 ? "0.0.83-perfo480" : "0.0.83-perfz";
+#if defined(BURNOUT_OWN_GXM)
+constexpr const char *kBuild = "0.0.83-gxm161";  // own GXM renderer (eboot_gxm)
 #else
-constexpr const char *kBuild = kRelease ? "0.0.3" : "gl-109";
+constexpr const char *kBuild = kPerfForce480 ? "0.0.83-perfo480" : "0.0.83-tex142";
+#endif
+#else
+constexpr const char *kBuild = kRelease ? "1.0.0" : "gl-109";
 #endif
 
 // Bonus filters (bonus.hpp): state from unlocks.bin, applied to the renderer.
@@ -216,6 +299,39 @@ void write_profile();
 // the PS button rather than START+SELECT).
 int profiler_thread(SceSize, void *) {
     g_samples.reserve(1u << 16u);
+#if defined(BURNOUT_VITA_GL)
+    // Rendering build (a player's own race): the game's code sampled all the
+    // time, one section per 5 s tagged with the flip count, so the race
+    // windows can be matched with the game's log. The file is rewritten
+    // whole at each section (the player may leave with the PS button).
+    std::remove(kProfile);
+    std::uint64_t window_started = sceKernelGetProcessTimeWide();
+    unsigned window = 0u;
+    while (!g_profiler_stop.load(std::memory_order_relaxed)) {
+        ++g_samples[static_cast<std::uint32_t>(psprecomp_profile_label)];
+        sceKernelDelayThread(100);
+        const std::uint64_t now = sceKernelGetProcessTimeWide();
+        if (now - window_started < 5u * 1000u * 1000u) continue;
+        window_started = now;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> ranked(g_samples.begin(), g_samples.end());
+        g_samples.clear();
+        std::sort(ranked.begin(), ranked.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+        std::uint64_t total = 0u;
+        for (const auto &entry : ranked) total += entry.second;
+        if (std::FILE *out = std::fopen(kProfile, "a")) {
+            std::fprintf(out, "window %u flip %llu samples %llu\n", window++,
+                         static_cast<unsigned long long>(burnout::render::flip_count()),
+                         static_cast<unsigned long long>(total));
+            std::size_t shown = 0u;
+            for (const auto &[label, count] : ranked) {
+                if (++shown > 400u) break;
+                std::fprintf(out, "%08lx %lu\n", static_cast<unsigned long>(label), static_cast<unsigned long>(count));
+            }
+            std::fclose(out);
+        }
+    }
+    return 0;
+#endif
     bool was_measuring = false;
     while (!g_profiler_stop.load(std::memory_order_relaxed)) {
         const bool measuring = g_measuring.load(std::memory_order_relaxed);
@@ -232,9 +348,18 @@ void write_profile() {
     std::sort(ranked.begin(), ranked.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
     std::uint64_t total = 0u;
     for (const auto &entry : ranked) total += entry.second;
+#if defined(BURNOUT_VITA_GL)
+    // The rendering build appends its windows as it goes: the last, partial
+    // one is added (an automatic race ends here and must keep the others).
+    std::FILE *out = std::fopen(kProfile, "a");
+    if (out == nullptr) return;
+    std::fprintf(out, "window last flip %llu samples %llu\n", static_cast<unsigned long long>(burnout::render::flip_count()),
+                 static_cast<unsigned long long>(total));
+#else
     std::FILE *out = std::fopen(kProfile, "w");
     if (out == nullptr) return;
     std::fprintf(out, "samples %llu\n", static_cast<unsigned long long>(total));
+#endif
     for (const auto &[label, count] : ranked) std::fprintf(out, "%08lx %lu\n", static_cast<unsigned long>(label),
                                                            static_cast<unsigned long>(count));
     std::fclose(out);
@@ -329,9 +454,27 @@ std::string run_pass(int arm_mhz, const burnout::InputScript &script, bool timed
     // Walks the display lists on another core (no faster: the game waits for
     // the GE right after submitting).
     options.async_ge = g_settings.async_ge;
+#if defined(BURNOUT_PGO_GENERATE)
+    options.race_tick = [](std::uint64_t since) {
+        // Every minute after the race data loads (each dump holds all the
+        // counts so far: the last one written is the longest run).
+        static std::uint64_t next = 3600u;
+        if (since >= next) {
+            next += 3600u;
+            pgo_dump();
+        }
+    };
+#endif
+#if defined(PERF_COUNTERS)
+    // Test races without the player (ux0:data/burnout/hold_cross.txt).
+    if (std::FILE *f = std::fopen((std::string(kRoot) + "hold_cross.txt").c_str(), "rb")) {
+        std::fclose(f);
+        options.hold_cross_in_race = true;
+        std::fprintf(stderr, "[vita] test switch hold_cross.txt: CROSS held from 20 s after the race data loads\n");
+    }
+#endif
     options.live_buttons = [] {
-        SceCtrlData pad{};
-        sceCtrlPeekBufferPositive(0, &pad, 1);
+        const SceCtrlData pad = pad_state();
         // L + R + DOWN: a screenshot in ux0:data/burnout-frames and the next
         // frame's draws in the log (one per press; L + R + SELECT opens the VSH menu).
         static bool held = false;
@@ -342,16 +485,28 @@ std::string run_pass(int arm_mhz, const burnout::InputScript &script, bool timed
 #if defined(PERF_COUNTERS)
         // Remote screenshot (test builds, 2026-11-13): the PC drops
         // ux0:data/burnout/shot.txt over FTP; checked twice a second.
-        static unsigned shot_poll = 0u;
-        if (++shot_poll % 30u == 0u) {
-            static const std::string shot = std::string(kRoot) + "shot.txt";
-            if (std::FILE *f = std::fopen(shot.c_str(), "rb")) {
-                std::fclose(f);
-                sceIoRemove(shot.c_str());
-                burnout::render::request_capture(false);
-                std::fprintf(stderr, "[vita] remote screenshot requested\n");
-            }
-        }
+        // gxm5: polled by a thread of its own (an fopen on the memory card
+        // every 30 pad reads cost the game's core ~0.2 ms a frame on average).
+        static const bool poller = [] {
+            pthread_t thread;
+            const bool ok = pthread_create(&thread, nullptr, [](void *) -> void * {
+                sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), 0x80000);  // the system core, if open
+                static const std::string shot = std::string(kRoot) + "shot.txt";
+                for (;;) {
+                    sceKernelDelayThread(500000);
+                    if (std::FILE *f = std::fopen(shot.c_str(), "rb")) {
+                        std::fclose(f);
+                        sceIoRemove(shot.c_str());
+                        burnout::render::request_capture(false);
+                        std::fprintf(stderr, "[vita] remote screenshot requested\n");
+                    }
+                }
+                return nullptr;
+            }, nullptr) == 0;
+            if (ok) pthread_detach(thread);
+            return ok;
+        }();
+        (void)poller;
 #endif
         // Bonus filters, live: L + R + RIGHT / LEFT = next / previous filter
         // in slot 1, L + R + UP = all off (saved to unlocks.bin on change).
@@ -513,17 +668,19 @@ std::string run_pass(int arm_mhz, const burnout::InputScript &script, bool timed
             g_bonus.paint = burnout::paints::chosen();
             apply_bonus();  // saves unlocks.bin
         }
+        if (burnout::bonus_menu::laps() != g_bonus.laps) {  // the Race options' LAPS row
+            g_bonus.laps = burnout::bonus_menu::laps();
+            apply_bonus();
+        }
     };
     options.button_filter = [](std::uint32_t buttons) { return burnout::bonus_menu::filter_buttons(buttons); };
     options.guest_call = [](std::uint32_t &f, std::uint32_t &a0, std::uint32_t &a1) { return burnout::bonus_menu::take_guest_call(f, a0, a1); };
     options.live_analog = [] {
-        SceCtrlData pad{};
-        sceCtrlPeekBufferPositive(0, &pad, 1);
+        const SceCtrlData pad = pad_state();
         return static_cast<std::uint32_t>(pad.lx) | (static_cast<std::uint32_t>(pad.ly) << 8u);  // left stick
     };
     options.quit_requested = [] {
-        SceCtrlData pad{};
-        sceCtrlPeekBufferPositive(0, &pad, 1);
+        const SceCtrlData pad = pad_state();
         return (pad.buttons & (SCE_CTRL_START | SCE_CTRL_SELECT)) == (SCE_CTRL_START | SCE_CTRL_SELECT);
     };
 #else
@@ -553,6 +710,80 @@ std::string run_pass(int arm_mhz, const burnout::InputScript &script, bool timed
     return text.str();
 }
 
+#if defined(BURNOUT_VITA_GL)
+// gxm34: asynchronous log (Doro: "ring buffer + writer thread"). stderr's
+// own writes go to a 1 MiB ring in memory (a copy, no card access); a writer
+// thread on core 3 empties it to the card every 50 ms. A game thread never
+// waits for the memory card. Full ring: the text is dropped and counted.
+// log_unbuffered.txt: the old direct writes (nothing lost on a crash).
+constexpr std::size_t kLogRing = 1u << 20u;
+char g_log_ring[kLogRing];
+std::size_t g_log_head{}, g_log_tail{};  // written / read, under g_log_lock
+std::uint64_t g_log_dropped{};
+SceKernelLwMutexWork g_log_lock;
+SceUID g_log_fd = -1;
+std::atomic<bool> g_log_stop{false};
+
+_READ_WRITE_RETURN_TYPE log_ring_write(struct _reent *, void *, const char *text, _READ_WRITE_BUFSIZE_TYPE bytes) {
+    const std::size_t n = static_cast<std::size_t>(bytes);
+    sceKernelLockLwMutex(&g_log_lock, 1, nullptr);
+    if (kLogRing - (g_log_head - g_log_tail) < n) {
+        g_log_dropped += n;
+    } else {
+        std::size_t at = g_log_head % kLogRing;
+        const std::size_t first = std::min(n, kLogRing - at);
+        std::memcpy(g_log_ring + at, text, first);
+        std::memcpy(g_log_ring, text + first, n - first);
+        g_log_head += n;
+    }
+    sceKernelUnlockLwMutex(&g_log_lock, 1);
+    return bytes;
+}
+// Writes what the ring holds to the card (writer thread, or the exit).
+void log_ring_drain() {
+    static char chunk[64 * 1024];
+    for (;;) {
+        sceKernelLockLwMutex(&g_log_lock, 1, nullptr);
+        const std::size_t ready = std::min<std::size_t>(g_log_head - g_log_tail, sizeof(chunk));
+        const std::size_t at = g_log_tail % kLogRing;
+        const std::size_t first = std::min(ready, kLogRing - at);
+        std::memcpy(chunk, g_log_ring + at, first);
+        std::memcpy(chunk + first, g_log_ring, ready - first);
+        g_log_tail += ready;
+        static std::uint64_t reported = 0u;
+        const std::uint64_t dropped = g_log_dropped;
+        sceKernelUnlockLwMutex(&g_log_lock, 1);
+        if (ready == 0u) break;
+        if (g_log_fd >= 0) sceIoWrite(g_log_fd, chunk, ready);
+        if (dropped != reported) {
+            char line[96];
+            const int len = std::snprintf(line, sizeof(line), "[log] %llu bytes dropped (ring full)\n", static_cast<unsigned long long>(dropped));
+            if (g_log_fd >= 0 && len > 0) sceIoWrite(g_log_fd, line, static_cast<SceSize>(len));
+            reported = dropped;
+        }
+    }
+}
+int log_writer(SceSize, void *) {
+    burnout::move_to_system_core(SCE_KERNEL_CPU_MASK_USER_2);  // core 3 when the system lets it
+    while (!g_log_stop.load()) {
+        sceKernelDelayThread(50 * 1000);
+        log_ring_drain();
+    }
+    log_ring_drain();
+    return 0;
+}
+bool log_ring_start(const std::string &path) {
+    g_log_fd = sceIoOpen(path.c_str(), SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
+    if (g_log_fd < 0) return false;
+    sceKernelCreateLwMutex(&g_log_lock, "log_ring", 0, 0, nullptr);
+    const SceUID t = sceKernelCreateThread("log_writer", log_writer, 0x10000100, 0x4000, 0, 0, nullptr);
+    if (t < 0) return false;
+    stderr->_write = log_ring_write;  // the shared stderr FILE (freopen'd above)
+    sceKernelStartThread(t, 0, nullptr);
+    return true;
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -560,13 +791,31 @@ int main() {
     // One log per build (ux0:data/burnout-gl-71m.log...), so several test
     // builds run in a row keep their logs; the previous session's is kept.
     const std::string log = std::string("ux0:data/burnout-") + kBuild + ".log";
-    std::remove((log + ".prev").c_str());
+    burnout_remove_file((log + ".prev").c_str());
     std::rename(log.c_str(), (log + ".prev").c_str());
     std::freopen(log.c_str(), "w", stderr);
 #else
     std::freopen(kLog, "w", stderr);
 #endif
+#if defined(BURNOUT_VITA_GL)
+    // gxm20: the log is written in blocks (the 300-flip report flushes it):
+    // unbuffered, each fprintf was its own write to the memory card and the
+    // report stalled the emulation thread ~100-160 ms every 5 s (~0.5 ms a
+    // frame). log_unbuffered.txt: as before (a crash then loses no line).
+    {
+        static char log_buffer[64 * 1024];
+        std::FILE *f = std::fopen("ux0:data/burnout/log_unbuffered.txt", "rb");
+        if (f != nullptr) std::fclose(f);
+        if (f != nullptr) std::setvbuf(stderr, nullptr, _IONBF, 0);
+        else {
+            std::setvbuf(stderr, log_buffer, _IOFBF, sizeof(log_buffer));
+            std::fflush(stderr);
+            if (!log_ring_start(log)) std::fprintf(stderr, "[log] asynchronous log could not start\n");
+        }
+    }
+#else
     std::setvbuf(stderr, nullptr, _IONBF, 0);
+#endif
     show_status(0xFF804000u);  // blue: running
 #if defined(BURNOUT_VITA_GL)
     const std::string label = std::string(BURNOUT_VITA_LABEL).empty() ? std::string(kBuild)
@@ -623,13 +872,17 @@ int main() {
             burnout::perf::note("effect buffers at 1x (ux0:data/burnout/offscreen_1x.txt)");
         }
         // (0.0.83-perff: burnout::ge_front_draw_skip_alternate(), draws on /
-        // skipped in turn; measured, see PERF_LOG.)
+        // skipped in turn; measured, see PERF_LOG.) draw_skip_ab.txt: the
+        // same (2026-11-19 memory traffic measure).
+        if (std::FILE *f = std::fopen((std::string(kRoot) + "draw_skip_ab.txt").c_str(), "rb")) {
+            std::fclose(f);
+            burnout::ge_front_draw_skip_alternate();
+        }
         // 30-fps limiter off in races (tools/patch_frame_rate.py, PC setting
         // fps60) when ux0:data/burnout/fps60.txt exists: the brief's "frame
         // once the limiter is removed".
         if (std::FILE *f = std::fopen((std::string(kRoot) + "fps60.txt").c_str(), "rb")) {
             std::fclose(f);
-            burnout::set_sixty_fps(true);
             burnout::perf::note("fps60 on (ux0:data/burnout/fps60.txt): one vblank a frame in races");
             if (std::FILE *g = std::fopen((std::string(kRoot) + "single_step.txt").c_str(), "rb")) {
                 std::fclose(g);
@@ -639,6 +892,15 @@ int main() {
         }
     }
 #endif
+    // 60 fps in races by default in every build (LB, 2026-12-02);
+    // ux0:data/burnout/fps30.txt keeps the game's own 30.
+    if (std::FILE *f = std::fopen((std::string(kRoot) + "fps30.txt").c_str(), "rb")) {
+        std::fclose(f);
+        std::fprintf(stderr, "[vita] fps30.txt: 30 fps in races\n");
+    } else {
+        burnout::set_sixty_fps(true);
+        std::fprintf(stderr, "[vita] 60 fps in races\n");
+    }
     if (kSoundCore2) g_settings.sound_core1 = false;  // test: SAS mixer and audio beside the GL thread
     std::fprintf(stderr, "[vita] %s: %s, scale %d, sound %d, frame skip %d, shader cache %d\n", kBuild,
                  g_settings.auto_race ? "scripted test race" : "free play", g_settings.render_scale, g_settings.sound ? 1 : 0,
@@ -822,6 +1084,7 @@ int main() {
         g_bonus.enabled = true;  // always (0.0.47-0.0.50 could save it off: no BONUS row, no Heavyweights)
         g_bonus.active = {};
         burnout::paints::set_chosen(g_bonus.paint);  // the paint chosen last time
+        burnout::bonus_menu::set_laps(g_bonus.laps);  // the laps chosen last time
         apply_bonus();
         // PPSSPP texture pack: ux0:data/burnout/textures/<game id>/textures.ini.
         // Only when the player installed one: nothing changes otherwise.
@@ -832,16 +1095,48 @@ int main() {
         // Fixed presets, or as the players' builds with dynres.txt (2026-11-14).
         burnout::gl::set_dynamic_resolution(test_switch("dynres.txt") && kDynamicRes, 1.5f, kDynamicPin);
 #else
-        burnout::gl::set_dynamic_resolution(kDynamicRes, 1.5f, kDynamicPin);
+        // gxm146 (2026-12-02, the build without counters compared with gxm144):
+        // Since gxm161 (LB, 2026-12-07): 960x544 fixed by default, as LB
+        // validated every build since 2026-12-02 (no_dynres.txt on his Vita);
+        // ux0:data/burnout/dynres.txt turns the dynamic resolution on.
+        bool dynres = false;
+        if (std::FILE *f = std::fopen((std::string(kRoot) + "dynres.txt").c_str(), "rb")) {
+            std::fclose(f);
+            dynres = kDynamicRes;
+            std::fprintf(stderr, "[vita] dynres.txt: dynamic resolution on\n");
+        }
+        burnout::gl::set_dynamic_resolution(dynres, 1.5f, kDynamicPin);
 #endif
         if (g_psp_picture) burnout::gl::set_picture_scale(1.0f);
         burnout::gl::set_thin_foliage(kThinFoliage, kThinNear, kThinFar);
         burnout::render::configure(render);
         burnout::gl::set_stencil_ab(kStencilAB);
         burnout::gl::set_gpu_probe(kGpuProbe);
-        burnout::gl::set_all_probe(kAllProbe);
-        burnout::gl::set_probe_set(kProbeSet);
+        // ux0:data/burnout/all_probe.txt holding 1, 2 or 3 (PERF builds,
+        // 2026-11-15): the GPU probe set on every draw without a rebuild
+        // (1: normal / 32x32 scissor / white texture / no blending; 2: normal /
+        // no draws; 3: normal / first triangle / 1x1 viewport), 600 frames a mode.
+        int probe_set = kProbeSet;
+        bool all_probe = kAllProbe;
+#if defined(PERF_COUNTERS)
+        if (std::FILE *f = std::fopen("ux0:data/burnout/all_probe.txt", "rb")) {
+            const int c = std::fgetc(f);
+            std::fclose(f);
+            if (c >= '1' && c <= '3') {
+                all_probe = true;
+                probe_set = c - '0';
+            }
+        }
+#endif
+        burnout::gl::set_all_probe(all_probe);
+        burnout::gl::set_probe_set(probe_set);
+        std::fprintf(stderr, "[vita] GPU probe: %s, set %d\n", all_probe ? "on" : "off", probe_set);
         burnout::gl::set_no_trees(kNoTrees);
+        if (std::FILE *f = std::fopen("ux0:data/burnout/foliage_probe.txt", "rb")) {
+            std::fclose(f);
+            burnout::gl::set_foliage_probe(true);
+            std::fprintf(stderr, "[vita] transparency probe on (300-frame windows: normal, no foliage cut-outs, no cut-outs, no blended 3D)\n");
+        }
         burnout::gl::set_fragment_mediump(kMediump);
         burnout::gl::set_reorder_cutouts(kReorder);
         burnout::gl::set_merge_cutouts(kMergeCutouts || kMergeAll, kMergeAll);
@@ -907,6 +1202,9 @@ int main() {
     write_profile();
 #endif
     std::fflush(stderr);
+#if defined(BURNOUT_VITA_GL)
+    log_ring_drain();
+#endif
     show_status(ok ? 0xFF00C000u : 0xFF0000C0u);  // green done / red error
     sceKernelDelayThread(10 * 1000 * 1000);
     sceKernelExitProcess(0);

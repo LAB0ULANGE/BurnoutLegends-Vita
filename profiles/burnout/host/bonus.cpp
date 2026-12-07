@@ -12,11 +12,14 @@ namespace burnout::bonus {
 namespace {
 
 // unlocks.bin: "BLB1", u32 version, u8 enabled, u8 test_unlock_all, u8 antialias, u8 paint + 1,
-// u64 unlocked[2], char active[3][24].
+// u64 unlocked[2], char active[3][24], then (since 0.0.4) u8 Single Event
+// laps and 3 spare bytes. Files without the laps (100 bytes) still load.
 constexpr char kMagic[4]{'B', 'L', 'B', '1'};
 constexpr std::uint32_t kVersion = 1u;
 constexpr std::size_t kIdSize = 24u;
-constexpr std::size_t kFileSize = 4u + 4u + 4u + 16u + 3u * kIdSize;
+constexpr std::size_t kOldFileSize = 4u + 4u + 4u + 16u + 3u * kIdSize;
+constexpr std::size_t kLapsByte = kOldFileSize;
+constexpr std::size_t kFileSize = kOldFileSize + 4u;
 
 } // namespace
 
@@ -25,7 +28,8 @@ State load(const std::string &path) {
     std::FILE *file = std::fopen(path.c_str(), "rb");
     if (file == nullptr) return state;
     unsigned char data[kFileSize]{};
-    const bool whole = std::fread(data, 1u, kFileSize, file) == kFileSize;
+    const std::size_t read = std::fread(data, 1u, kFileSize, file);
+    const bool whole = read >= kOldFileSize;
     std::fclose(file);
     std::uint32_t version = 0u;
     std::memcpy(&version, data + 4, 4);
@@ -34,6 +38,7 @@ State load(const std::string &path) {
     state.test_unlock_all = false;  // the old test builds stored 1 here
     state.antialias = data[10] != 0u;
     state.paint = static_cast<int>(data[11]) - 1;
+    if (read >= kFileSize && data[kLapsByte] >= 1u && data[kLapsByte] <= 9u) state.laps = data[kLapsByte];
     std::memcpy(state.unlocked.data(), data + 12, 16);
     for (std::size_t i = 0; i < 3u; ++i) {
         char id[kIdSize + 1]{};
@@ -54,6 +59,7 @@ bool save(const std::string &path, const State &state) {
     std::memcpy(data + 12, state.unlocked.data(), 16);
     for (std::size_t i = 0; i < 3u; ++i)
         std::memcpy(data + 28 + i * kIdSize, state.active[i].c_str(), std::min(state.active[i].size(), kIdSize - 1u));
+    data[kLapsByte] = static_cast<unsigned char>(std::clamp(state.laps, 1, 9));
     std::FILE *file = std::fopen(path.c_str(), "wb");
     if (file == nullptr) return false;
     const bool ok = std::fwrite(data, 1u, kFileSize, file) == kFileSize;

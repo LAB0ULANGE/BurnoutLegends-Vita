@@ -22,6 +22,9 @@ std::uint64_t g_runtime_thread_switch_generation_fast = 0u;
 namespace {
 using RuntimePostImportHook = void (*)(Runtime &, AllegrexContext &);
 RuntimePostImportHook g_post_import_hook = nullptr;
+// Research (2026-12-02, render thread): sees every import call (library, nid) before it runs.
+using RuntimeImportObserver = void (*)(std::string_view, std::uint32_t, const AllegrexContext &);
+RuntimeImportObserver g_import_observer = nullptr;
 std::int32_t g_runtime_thread_uid = -1;
 std::array<char, 64> g_runtime_thread_name{};
 std::uint32_t g_runtime_dispatch_pc = 0u;
@@ -111,6 +114,7 @@ void set_runtime_post_chained_call_hook(RuntimePostChainedCallHook hook) noexcep
 }
 
 void set_runtime_post_import_hook(RuntimePostImportHook hook) noexcept { g_post_import_hook = hook; }
+void set_runtime_import_observer(RuntimeImportObserver observer) noexcept { g_import_observer = observer; }
 void set_runtime_thread_identity(std::int32_t uid, const std::string &name) noexcept {
     if (uid != g_runtime_thread_uid) ++g_runtime_thread_switch_generation_fast;
     g_runtime_thread_uid = uid;
@@ -122,6 +126,7 @@ std::int32_t runtime_thread_uid() noexcept { return g_runtime_thread_uid; }
 const char *runtime_thread_name() noexcept { return g_runtime_thread_name.data(); }
 std::uint32_t runtime_dispatch_pc() noexcept { return g_runtime_dispatch_pc; }
 std::uint32_t runtime_current_ra() noexcept { return g_runtime_cpu != nullptr ? g_runtime_cpu->gpr[31] : 0u; }
+std::uint32_t runtime_current_sp() noexcept { return g_runtime_cpu != nullptr ? g_runtime_cpu->gpr[29] : 0u; }
 RuntimeExecutionContextToken capture_runtime_execution_context() noexcept {
     return RuntimeExecutionContextToken{g_runtime_thread_uid, g_runtime_thread_switch_generation_fast};
 }
@@ -1154,6 +1159,7 @@ void Runtime::invoke_native_fast_path(std::uint32_t address, AllegrexContext &ct
 void Runtime::invoke_import_cached(std::uint32_t slot, std::string_view library,
                                    std::uint32_t nid, AllegrexContext &ctx) {
     if (hle_histogram_enabled_) ++hle_histogram_[hle_key(library, nid)];
+    if (g_import_observer != nullptr) g_import_observer(library, nid, ctx);
 
     const HleFunction *bound = slot < import_bindings_.size() ? import_bindings_[slot] : nullptr;
     if (bound == nullptr) {
@@ -1181,6 +1187,7 @@ void Runtime::invoke_import(std::string_view library, std::uint32_t nid, Allegre
     // while a thread spinning on an operation the host never completes shows up
     // as a huge count on one or two wait imports.
     if (hle_histogram_enabled_) ++hle_histogram_[hle_key(library, nid)];
+    if (g_import_observer != nullptr) g_import_observer(library, nid, ctx);
     const auto library_it = hle_.find(library);
     const auto function_it = library_it != hle_.end()
         ? library_it->second.find(nid) : HleLibrary::const_iterator{};

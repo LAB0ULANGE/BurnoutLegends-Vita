@@ -66,6 +66,13 @@ void register_current_thread(const char *name) {
     entry.id = sceKernelGetThreadId();
 }
 
+const char *name_of(int thread_id) {
+    const int n = std::min(g_count.load(), kMax);
+    for (int i = 0; i < n; ++i)
+        if (g_entries[static_cast<std::size_t>(i)].id == thread_id) return g_entries[static_cast<std::size_t>(i)].name;
+    return nullptr;
+}
+
 std::string report() {
     std::lock_guard lock(g_report_mutex);
     const std::uint64_t wall = sceKernelGetProcessTimeWide();
@@ -117,6 +124,7 @@ void *profile_target() { return g_profile_target; }
 #else
 void register_current_thread(const char *) {}
 void *profile_target() { return nullptr; }
+const char *name_of(int) { return nullptr; }
 #endif
 std::string report() { return {}; }
 

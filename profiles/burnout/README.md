@@ -35,6 +35,7 @@ python profiles/burnout/tools/patch_native.py out/gen
 python profiles/burnout/tools/patch_cars.py out/gen
 python profiles/burnout/tools/patch_frame_rate.py out/gen
 python profiles/burnout/tools/patch_trax.py out/gen
+python profiles/burnout/tools/patch_race_laps.py out/gen
 ```
 
 The unit span must be 16 KiB (16384): the runtime's fast unit index and the

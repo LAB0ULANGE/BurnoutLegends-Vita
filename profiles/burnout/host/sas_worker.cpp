@@ -59,7 +59,15 @@ void run() {
 
 #if defined(__vita__)
 void *thread_main(void *core_mask) {
-    const bool system_core = move_to_system_core(static_cast<int>(reinterpret_cast<std::uintptr_t>(core_mask)));
+    // sas_core2.txt (measure, 2026-11-19): stays on core 2 (the GL thread's,
+    // with room) so core 3 is left to the GE front end the game waits for.
+    const bool stay = [] {
+        std::FILE *f = std::fopen("ux0:data/burnout/sas_core2.txt", "rb");
+        if (f != nullptr) std::fclose(f);
+        return f != nullptr;
+    }();
+    if (stay) sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), SCE_KERNEL_CPU_MASK_USER_2);
+    const bool system_core = !stay && move_to_system_core(static_cast<int>(reinterpret_cast<std::uintptr_t>(core_mask)));
     std::fprintf(stderr, "[sas] mixer thread on %s\n", system_core ? "the system core (3)" : "its usual core");
     // Above the GL thread sharing the core, so the game seldom waits for it.
     sceKernelChangeThreadPriority(sceKernelGetThreadId(), 80);

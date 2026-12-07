@@ -4,6 +4,7 @@
 // growing heap tells a leak (bytes in use climb) from fragmentation (they do
 // not). gl-103j: the heap top rose ~68 MiB in a 4 min race, our own tables
 // staying flat.
+#include "core_load.hpp"
 #include "alloc_stats.hpp"
 
 #include <psp2/kernel/threadmgr.h>
@@ -109,7 +110,8 @@ std::string report() {
         if (net / 1024 == 0 && allocated / 1024 == 0) continue;
         SceKernelThreadInfo info{};
         info.size = sizeof(info);
-        const char *name = sceKernelGetThreadInfo(id, &info) >= 0 ? info.name : "?";
+        const char *registered = burnout::core_load::name_of(id);
+        const char *name = registered != nullptr ? registered : sceKernelGetThreadInfo(id, &info) >= 0 ? info.name : "?";
         at += std::snprintf(line + at, sizeof(line) - static_cast<std::size_t>(at), " %s %lld/%lld", name, net / 1024, allocated / 1024);
     }
     return line;

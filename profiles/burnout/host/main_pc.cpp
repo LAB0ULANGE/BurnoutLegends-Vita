@@ -472,6 +472,10 @@ int main(int argc, char **argv) {
                 g_bonus.paint = burnout::paints::chosen();
                 apply_bonus();
             }
+            if (burnout::bonus_menu::laps() != g_bonus.laps) {  // the Race options' LAPS row
+                g_bonus.laps = burnout::bonus_menu::laps();
+                apply_bonus();
+            }
         };
         options.button_filter = [](std::uint32_t buttons) { return burnout::bonus_menu::filter_buttons(buttons); };
         options.guest_call = [](std::uint32_t &f, std::uint32_t &a0, std::uint32_t &a1) { return burnout::bonus_menu::take_guest_call(f, a0, a1); };
@@ -493,6 +497,7 @@ int main(int argc, char **argv) {
         g_bonus.enabled = true;
         g_bonus.active = {};
         burnout::paints::set_chosen(g_bonus.paint);
+        burnout::bonus_menu::set_laps(g_bonus.laps);
         apply_bonus();
         for (const char *id : {"ULES00125", "ULUS10025", ""})
             if (burnout::texture_pack::open(g_root + "textures/" + id)) break;
@@ -502,7 +507,13 @@ int main(int argc, char **argv) {
         burnout::movie::prefetch({g_root + "USRDIR/ovid/FEMain.pmf", g_root + "USRDIR/ovid/startB.pmf", g_root + "USRDIR/ovid/WTour.pmf"});
 
         std::string sound_error;
-        if (!g_settings.sound) {
+        if (const char *dump = std::getenv("PSPRECOMP_BURNOUT_SOUND_DUMP")) {
+            // Tests: each audio channel written as raw s16 stereo to DIR, nothing played.
+            std::filesystem::create_directories(dump);
+            burnout::audio::start(0, dump, sound_error);
+            const int tracks = burnout::music::set_dir(g_root + "music_ima");
+            std::fprintf(stderr, "[pc] sound dumped to %s, %d music tracks\n", dump, tracks);
+        } else if (!g_settings.sound) {
             std::fprintf(stderr, "[pc] sound off (settings.ini)\n");
         } else if (burnout::audio::start_output(sound_error)) {
             const int tracks = burnout::music::set_dir(g_root + "music_ima");

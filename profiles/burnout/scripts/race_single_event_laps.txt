@@ -1,0 +1,16 @@
+# Burnout Legends ULES00125: cold boot -> Single Event -> Race (laps).
+# Same boot as race_world_tour_compact.txt up to the main menu.
+hold   120   126  START      # skip the intro movie
+hold   420   426  START      # title screen -> profile menu
+hold   600   606  CROSS      # "Charger profil"
+hold   800   806  CIRCLE     # back to the main menu
+hold   900   906  DOWN       # World Tour -> Single Event
+hold  1000  1006  CROSS
+hold  1100  1106  CROSS
+hold  1200  1206  CROSS
+hold  1300  1306  CROSS
+hold  1400  1406  CROSS
+pulse 1500  1700   60  6  CROSS
+# Race: full throttle, boost every 4 s.
+hold  1700 99999  CROSS
+pulse 1700 99999  240 30 R

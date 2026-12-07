@@ -18,6 +18,7 @@
 
 using GLchar = char;
 using GLsizeiptr = std::ptrdiff_t;
+using GLintptr = std::ptrdiff_t;
 
 #define GL_FRAGMENT_SHADER 0x8B30
 #define GL_VERTEX_SHADER 0x8B31
@@ -56,7 +57,7 @@ using GLsizeiptr = std::ptrdiff_t;
     X(void, glLinkProgram, (GLuint program))                                                             \
     X(void, glGetProgramiv, (GLuint program, GLenum name, GLint *value))                                 \
     X(void, glGetProgramInfoLog, (GLuint program, GLsizei size, GLsizei *length, GLchar *log))           \
-    X(void, glUseProgram, (GLuint program))                                                                  X(void, glDeleteProgram, (GLuint program))                                                               X(void, glBindBuffer, (GLenum target, GLuint buffer)) X(void, glGenBuffers, (GLsizei n, GLuint *buffers)) X(void, glDeleteBuffers, (GLsizei n, const GLuint *buffers)) X(void, glBufferData, (GLenum target, GLsizeiptr size, const void *data, GLenum usage))                                                \
+    X(void, glUseProgram, (GLuint program))                                                                  X(void, glDeleteProgram, (GLuint program))                                                               X(void, glBindBuffer, (GLenum target, GLuint buffer)) X(void, glGenBuffers, (GLsizei n, GLuint *buffers)) X(void, glDeleteBuffers, (GLsizei n, const GLuint *buffers)) X(void, glBufferData, (GLenum target, GLsizeiptr size, const void *data, GLenum usage)) X(void, glBufferSubData, (GLenum target, GLintptr offset, GLsizeiptr size, const void *data))                                                \
     X(GLint, glGetUniformLocation, (GLuint program, const GLchar *name))                                 \
     X(void, glUniform1i, (GLint location, GLint v0))                                                     \
     X(void, glUniform1f, (GLint location, GLfloat v0))                                                   \

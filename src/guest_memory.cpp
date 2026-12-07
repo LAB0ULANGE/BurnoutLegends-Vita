@@ -8,6 +8,10 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 
 namespace psprecomp {
 
@@ -17,6 +21,7 @@ std::int32_t runtime_thread_uid() noexcept;
 const char *runtime_thread_name() noexcept;
 std::uint32_t runtime_dispatch_pc() noexcept;
 std::uint32_t runtime_current_ra() noexcept;
+std::uint32_t runtime_current_sp() noexcept;
 
 namespace {
 struct WriteWatch {
@@ -57,9 +62,115 @@ bool overlaps_watch(std::uint32_t address, std::size_t length) {
            static_cast<std::uint64_t>(canonical_watch) < first_end;
 }
 
+// PSPRECOMP_WATCH_WRITE_AGG=1 (research, 2026-11-15): instead of one line per
+// write, count the watched writes by (dispatch pc, return address, GE opcode
+// of the stored word) and print the largest counts at exit. Used to find the
+// game functions that write the display lists (0x08400000-0x085FFFFF).
+struct WatchAggregate {
+    std::mutex mutex;
+    std::unordered_map<std::uint64_t, std::uint64_t> counts;  // pc << 32 | ra
+    std::unordered_map<std::uint64_t, std::uint64_t> opcodes;  // pc << 8 | opcode
+    std::uint64_t total{};
+    // Research (2026-12-02, render on another core): writes by (dispatch pc, 64 KiB region).
+    std::unordered_map<std::uint64_t, std::uint64_t> regions;
+    std::vector<std::uint32_t> writers;  // last writer's return address per watched word
+    // GE CALL words (opcode 0x0A) written: the guest call chain found by a
+    // stack scan (words that point just after a JAL), counted per chain.
+    std::map<std::vector<std::uint32_t>, std::uint64_t> call_chains;
+    ~WatchAggregate() {
+        if (!call_chains.empty()) {
+            std::vector<std::pair<std::vector<std::uint32_t>, std::uint64_t>> rows(call_chains.begin(), call_chains.end());
+            std::sort(rows.begin(), rows.end(), [](const auto &x, const auto &y) { return x.second > y.second; });
+            for (std::size_t i = 0; i < rows.size() && i < 60u; ++i) {
+                std::fprintf(stderr, "[watch-call] %llu:", static_cast<unsigned long long>(rows[i].second));
+                for (std::uint32_t v : rows[i].first) std::fprintf(stderr, " %08X", v);
+                std::fputc('\n', stderr);
+            }
+        }
+        if (!regions.empty()) {
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> rows(regions.begin(), regions.end());
+            std::sort(rows.begin(), rows.end(), [](const auto &x, const auto &y) { return x.second > y.second; });
+            for (std::size_t i = 0; i < rows.size() && i < 200u; ++i)
+                std::fprintf(stderr, "[watch-region] pc %08X region %08X writes %llu\n", static_cast<std::uint32_t>(rows[i].first >> 32u),
+                             static_cast<std::uint32_t>(rows[i].first) << 16u, static_cast<unsigned long long>(rows[i].second));
+        }
+        if (counts.empty()) return;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> rows(counts.begin(), counts.end());
+        std::sort(rows.begin(), rows.end(), [](const auto &x, const auto &y) { return x.second > y.second; });
+        std::fprintf(stderr, "[watch-agg] %llu watched writes, %zu (pc, ra) pairs\n", static_cast<unsigned long long>(total), rows.size());
+        for (std::size_t i = 0; i < rows.size() && i < 80u; ++i) {
+            const auto pc = static_cast<std::uint32_t>(rows[i].first >> 32u), ra = static_cast<std::uint32_t>(rows[i].first);
+            std::fprintf(stderr, "[watch-agg] pc %08X ra %08X writes %llu (%.2f%%)\n", pc, ra, static_cast<unsigned long long>(rows[i].second),
+                         100.0 * static_cast<double>(rows[i].second) / static_cast<double>(total));
+        }
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> ops(opcodes.begin(), opcodes.end());
+        std::sort(ops.begin(), ops.end(), [](const auto &x, const auto &y) { return x.second > y.second; });
+        for (std::size_t i = 0; i < ops.size() && i < 150u; ++i)
+            std::fprintf(stderr, "[watch-agg] pc %08X opcode %02X words %llu\n", static_cast<std::uint32_t>(ops[i].first >> 8u),
+                         static_cast<unsigned>(ops[i].first & 0xFFu), static_cast<unsigned long long>(ops[i].second));
+    }
+};
+WatchAggregate &watch_aggregate() {
+    static WatchAggregate aggregate;
+    return aggregate;
+}
+const GuestMemory *g_watch_memory{};
+const bool g_watch_aggregate = [] {
+    const char *v = std::getenv("PSPRECOMP_WATCH_WRITE_AGG");
+    return v != nullptr && *v != '\0' && *v != '0';
+}();
+
+} // namespace
+
+// The return address of the last write into the watched word at `address`
+// (PSPRECOMP_WATCH_WRITE_AGG): 0 when none or outside the watch.
+std::uint32_t watch_writer(std::uint32_t address) noexcept {
+    if (!g_watch_aggregate) return 0u;
+    const WriteWatch &w = write_watch();
+    const std::uint32_t a = address & 0x1FFFFFFFu, base = w.address & 0x1FFFFFFFu;
+    if (a < base || a - base >= w.size) return 0u;
+    WatchAggregate &agg = watch_aggregate();
+    const std::uint32_t index = (a - base) / 4u;
+    return index < agg.writers.size() ? agg.writers[index] : 0u;
+}
+
+namespace {
 void log_write_watch(std::uint32_t address, std::size_t length, const char *operation,
                      std::uint64_t old_value, std::uint64_t new_value) {
     if (!overlaps_watch(address, length)) return;
+    if (g_watch_aggregate) {
+        WatchAggregate &agg = watch_aggregate();
+        const std::uint32_t pc = runtime_dispatch_pc(), ra = runtime_current_ra();
+        const std::uint32_t opcode = length == 4u ? static_cast<std::uint32_t>(new_value >> 24u) & 0xFFu : 0xFFu;
+        std::vector<std::uint32_t> chain;
+        if (opcode == 0x0Au && g_watch_memory != nullptr) {
+            chain.push_back(pc);
+            chain.push_back(ra);
+            const std::uint32_t sp = runtime_current_sp();
+            for (std::uint32_t k = 0; k < 256u && chain.size() < 10u && sp >= 0x08800000u && sp + 4u * k < 0x0A000000u; ++k) {
+                const std::uint32_t v = g_watch_memory->load32(sp + 4u * k);
+                if (v < 0x08804008u || v >= 0x08B00000u || (v & 3u) != 0u) continue;
+                if ((g_watch_memory->load32(v - 8u) >> 26u) != 3u) continue;  // JAL before its delay slot
+                if (v == ra) continue;
+                chain.push_back(v);
+            }
+        }
+        std::lock_guard lock(agg.mutex);
+        if (!chain.empty()) ++agg.call_chains[chain];
+        ++agg.total;
+        ++agg.counts[(static_cast<std::uint64_t>(pc) << 32u) | ra];
+        ++agg.opcodes[(static_cast<std::uint64_t>(pc) << 8u) | opcode];
+        ++agg.regions[(static_cast<std::uint64_t>(pc) << 32u) | ((address & 0x1FFFFFFFu) >> 16u)];
+        {
+            const WriteWatch &w = write_watch();
+            if (agg.writers.empty()) agg.writers.assign(w.size / 4u + 1u, 0u);
+            const std::uint32_t first = ((address & 0x1FFFFFFFu) - (w.address & 0x1FFFFFFFu)) / 4u;
+            for (std::uint32_t k = 0; k < (length + 3u) / 4u; ++k)
+                if (first + k < agg.writers.size()) agg.writers[first + k] = ra;
+        }
+        (void)operation; (void)old_value;
+        return;
+    }
     std::cerr << "[watch-write] uid=" << runtime_thread_uid()
               << " name=" << runtime_thread_name()
               << " pc=" << hex32(runtime_dispatch_pc())
@@ -74,6 +185,7 @@ void log_write_watch(std::uint32_t address, std::size_t length, const char *oper
 
 GuestMemory::GuestMemory(std::uint32_t size_bytes)
     : vram_(kVramSize, 0u), bytes_(size_bytes, 0u), write_watch_enabled_(std::getenv("PSPRECOMP_WATCH_WRITE") != nullptr) {
+    if (write_watch_enabled_ && g_watch_memory == nullptr) g_watch_memory = this;
     if (size_bytes != 32u * 1024u * 1024u && size_bytes != 64u * 1024u * 1024u) {
         throw Error("PSP RAM size must be 32 MiB or 64 MiB");
     }

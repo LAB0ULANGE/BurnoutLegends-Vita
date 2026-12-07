@@ -610,6 +610,22 @@ void set_state_only(bool enabled) {
     g_shadow_enabled.store(enabled, std::memory_order_relaxed);
 }
 
+// Its own buffer: a mix() under the caller's lock between two steps must not
+// clear the samples summed so far.
+std::vector<std::int32_t> g_mix_steps;
+void mix_begin() { g_mix_steps.assign(static_cast<std::size_t>(g_grain) * 2u, 0); }
+void mix_one(int voice) {
+    if (!valid(voice)) return;
+    Voice &v = g_voices[voice];
+    if (v.playing) mix_voice(v, g_mix_steps.data(), g_grain);
+}
+void mix_end(std::int16_t *out) {
+    const std::int32_t *mix = g_mix_steps.data();
+    for (std::uint32_t i = 0; i < g_grain * 2u; ++i)
+        out[i] = static_cast<std::int16_t>(std::clamp(mix[i], -32768, 32767));
+}
+int voice_count() noexcept { return kVoices; }
+
 void mix(std::int16_t *out) {
     if (t_state_only) {
         for (Voice &v : g_voices)

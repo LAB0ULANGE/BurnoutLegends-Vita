@@ -14,6 +14,9 @@ void register_current_thread(const char *name);
 // each thread's share. Empty on the first call and off the Vita.
 [[nodiscard]] std::string report();
 
+// Vita: the registered name of a thread (by kernel id), or null.
+[[nodiscard]] const char *name_of(int thread_id);
+
 // PC (Windows): the thread PSPRECOMP_PROFILE_THREAD names, once it registered
 // (a HANDLE), for the sampling profiler; null otherwise.
 [[nodiscard]] void *profile_target();

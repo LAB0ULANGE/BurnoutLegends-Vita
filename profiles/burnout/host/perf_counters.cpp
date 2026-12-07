@@ -44,6 +44,14 @@ std::atomic<bool> g_audio_other_core{false};
 
 void write_text(const char *line) {
     std::lock_guard<SyncMutex> lock(g_log_mutex);
+#if defined(__vita__) && defined(BURNOUT_VITA_GL)
+    // gxm37: into the main log (stderr, written to the card by the
+    // asynchronous log thread). burnout-perf.log was opened, written and
+    // flushed here on the calling thread (the emulation and GL threads)
+    // every 600 frames: the periodic stalls of gxm31-36 (up to 3.6 s).
+    std::fputs(line, stderr);
+    return;
+#endif
     if (g_log == nullptr) {
         g_log = std::fopen(kLogPath, "a");
         if (g_log == nullptr) return;

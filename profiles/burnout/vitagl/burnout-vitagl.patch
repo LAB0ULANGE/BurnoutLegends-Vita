@@ -1,5 +1,5 @@
 diff --git a/source/custom_shaders.c b/source/custom_shaders.c
-index e5b3d82..c8686da 100644
+index e5b3d82..1222f86 100644
 --- a/source/custom_shaders.c
 +++ b/source/custom_shaders.c
 @@ -224,7 +224,7 @@ char vgl_file_cache_path[256];
@@ -110,6 +110,135 @@ index e5b3d82..c8686da 100644
  #ifdef HAVE_PROFILING
  	shaders_draw_profiler_cnt += sceKernelGetProcessTimeLow() - draw_start;
  	shaders_draw_cnt++;
+@@ -3628,3 +3673,128 @@ void vglShaderGxpBinary(GLsizei count, const GLuint *handles, const void *binary
+ 	sceGxmShaderPatcherRegisterProgram(gxm_shader_patcher, s->prog, &s->id);
+ 	s->unif_buf_size = sceGxmProgramGetDefaultUniformBufferSize(s->prog);
+ }
++
++
++// Burnout patch (2026-11-19, own GXM path, first brick): one draw of `count`
++// 16-bit indices from GPU buffers with the current program, textures,
++// uniforms and state, without the GL vertex arrays: the caller gives the
++// layout of GL attributes 0-3 (componentCount 0: not an array) and keeps the
++// patched vertex program in *cache. GL_FALSE before anything is set when it
++// cannot (no program, a buffer without memory, an attribute the program
++// reads that is not an array); the caller then draws through GL.
++GLboolean vglDrawDirect(vglDirectCache *cache, uint32_t layout, GLuint vertex_buffer, GLuint index_buffer,
++                        const SceGxmVertexAttribute *attrs, uint16_t stride, GLsizei count,
++                        const void *vertex_uniforms, const void *fragment_uniforms) {
++	if (cur_program == 0 || vertex_buffer == 0 || index_buffer == 0 || count <= 0)
++		return GL_FALSE;
++	program *p = &progs[cur_program - 1];
++	vbo *vb = (vbo *)vertex_buffer;
++	vbo *ib = (vbo *)index_buffer;
++	if (!vb->ptr || !ib->ptr || p->attr_num == 0 || p->attr_num > 4)
++		return GL_FALSE;
++	for (int i = 0; i < p->attr_num; i++) {
++		if (p->attr_map[i] >= 4 || attrs[p->attr_map[i]].componentCount == 0)
++			return GL_FALSE;
++	}
++	if (cache->program != p || cache->layout != layout || cache->vprog == NULL) {
++		SceGxmVertexAttribute a[4];
++		SceGxmVertexStream st[1];
++		st[0].stride = stride;
++		st[0].indexSource = SCE_GXM_INDEX_SOURCE_INDEX_16BIT;
++		for (int i = 0; i < p->attr_num; i++) {
++			const uint8_t attr_idx = p->attr_map[i];
++			a[i] = attrs[attr_idx];
++			a[i].streamIndex = 0;
++			a[i].regIndex = p->attr[attr_idx].regIndex;
++		}
++		SceGxmVertexProgram *vprog = NULL;
++		if (vglCreateVertexProgram(p->vshader->id, a, p->attr_num, st, 1, &vprog) < 0 || vprog == NULL)
++			return GL_FALSE;
++		cache->program = p;
++		cache->layout = layout;
++		cache->vprog = vprog;
++	}
++	scene_reset();
++	setup_frag_program();
++	for (int i = 0; i < p->max_frag_texunit_idx; i++) {
++		if (p->frag_texunits[i]) {
++			texture_unit *tex_unit = &texture_units[(int)p->frag_texunits[i]->sampler_index];
++			uint8_t tex_type = p->frag_texunits[i]->type == UNIFORM_CUBE_SAMPLER ? 2 : tex2d_override;
++			texture *tex = &texture_slots[tex_unit->tex_id[tex_type]];
++#ifdef HAVE_TEX_CACHE
++			restore_tex_cache(tex);
++#endif
++#ifndef TEXTURES_SPEEDHACK
++			tex->last_frame = vgl_framecount;
++#endif
++			sampler *smp = samplers[(int)p->frag_texunits[i]->sampler_index];
++			if (smp) {
++				vglSetTexMinFilter(&tex->gxm_tex, smp->min_filter);
++				vglSetTexMipFilter(&tex->gxm_tex, smp->mip_filter);
++				vglSetTexMagFilter(&tex->gxm_tex, smp->mag_filter);
++				vglSetTexUMode(&tex->gxm_tex, smp->u_mode);
++				vglSetTexVMode(&tex->gxm_tex, smp->v_mode);
++				vglSetTexMipmapCount(&tex->gxm_tex, smp->use_mips ? tex->mip_count : 0);
++				vglSetTexLodBias(&tex->gxm_tex, smp->lod_bias);
++				tex->overridden = GL_TRUE;
++			} else if (tex->overridden) {
++				vglSetTexMinFilter(&tex->gxm_tex, tex->min_filter);
++				vglSetTexMipFilter(&tex->gxm_tex, tex->mip_filter);
++				vglSetTexMagFilter(&tex->gxm_tex, tex->mag_filter);
++				vglSetTexUMode(&tex->gxm_tex, tex->u_mode);
++				vglSetTexVMode(&tex->gxm_tex, tex->v_mode);
++				vglSetTexMipmapCount(&tex->gxm_tex, tex->use_mips ? tex->mip_count : 0);
++				vglSetTexLodBias(&tex->gxm_tex, tex->lod_bias);
++				tex->overridden = GL_FALSE;
++			}
++			if (!vgl_state_cache || i >= 16 || memcmp(&vgl_cur_ftex[i], &tex->gxm_tex, sizeof(SceGxmTexture))) {
++				sceGxmSetFragmentTexture(gxm_context, i, &tex->gxm_tex);
++				if (i < 16) vgl_cur_ftex[i] = tex->gxm_tex;
++			}
++		}
++	}
++	if (!vgl_state_cache || vgl_cur_vprog != cache->vprog) {
++		sceGxmSetVertexProgram(gxm_context, cache->vprog);
++		vgl_cur_vprog = cache->vprog;
++	}
++	if (vertex_uniforms != NULL || fragment_uniforms != NULL) {
++		// The caller's own copies of the default uniform buffers (tex102):
++		// vitaGL's are not current, so its next draw uploads its own.
++		if (p->vert_uniforms && vertex_uniforms != NULL) {
++			void *buffer = vglReserveVertexUniformBuffer(p->vshader->unif_buf_size);
++			vgl_fast_memcpy(buffer, vertex_uniforms, p->vshader->unif_buf_size);
++		}
++		if (p->frag_uniforms && fragment_uniforms != NULL) {
++			void *buffer = vglReserveFragmentUniformBuffer(p->fshader->unif_buf_size);
++			vgl_fast_memcpy(buffer, fragment_uniforms, p->fshader->unif_buf_size);
++		}
++		dirty_shader_vert_unifs = GL_TRUE;
++		dirty_shader_frag_unifs = GL_TRUE;
++	} else {
++		upload_uniforms();
++	}
++	sceGxmSetVertexStream(gxm_context, 0, vb->ptr);
++	vb->last_frame = vgl_framecount;
++	ib->last_frame = vgl_framecount;
++	sceGxmDraw(gxm_context, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16, ib->ptr, count);
++	return GL_TRUE;
++}
++
++
++// Burnout patch (tex102): a program's GXM programs and vitaGL's copies of its
++// default uniform buffers (sizes in bytes), for callers that keep their own.
++GLboolean vglGetProgramDirect(GLuint prog, const SceGxmProgram **vertex, const SceGxmProgram **fragment,
++                              const void **vertex_uniforms, uint32_t *vertex_bytes, const void **fragment_uniforms, uint32_t *fragment_bytes) {
++	if (prog == 0)
++		return GL_FALSE;
++	program *p = &progs[prog - 1];
++	if (p->vshader == NULL || p->fshader == NULL)
++		return GL_FALSE;
++	*vertex = p->vshader->prog;
++	*fragment = p->fshader->prog;
++	*vertex_uniforms = p->vert_uniforms ? p->unif_vbuffer : NULL;
++	*vertex_bytes = p->vert_uniforms ? p->vshader->unif_buf_size : 0;
++	*fragment_uniforms = p->frag_uniforms ? p->unif_fbuffer : NULL;
++	*fragment_bytes = p->frag_uniforms ? p->fshader->unif_buf_size : 0;
++	return GL_TRUE;
++}
 diff --git a/source/draw.c b/source/draw.c
 index e9e6c8c..061a1ae 100644
 --- a/source/draw.c
@@ -413,10 +542,10 @@ index aad6b0e..f423d47 100644
  	// Invalidating viewport and culling
  	invalidate_viewport();
 diff --git a/source/vitaGL.h b/source/vitaGL.h
-index eeec610..e5a3c4a 100644
+index eeec610..9c8fe63 100644
 --- a/source/vitaGL.h
 +++ b/source/vitaGL.h
-@@ -1280,6 +1280,12 @@ void vglSetupGarbageCollector(int priority, int affinity);
+@@ -1280,6 +1280,15 @@ void vglSetupGarbageCollector(int priority, int affinity);
  
  // Change the scenes per frame value to use for the display and fbos rendertargets. Default value: 1, 1.
  void vglSetupRenderTargetScenesNum(uint8_t display_size, uint8_t fbo_size);
@@ -426,6 +555,9 @@ index eeec610..e5a3c4a 100644
 +void vglEnableStateCache(GLboolean on); // burnout patch: skip GXM program/texture sets equal to the previous draw
 +void vglEnableDrawProfile(GLboolean on); // burnout patch: time the parts of glDrawElements (custom shaders)
 +void vglGetDrawProfile(uint32_t *us); // burnout patch: 8 values, microseconds since the last call: frag program, textures, attributes, vertex program, uniforms, streams, whole glDrawElements, draws (count)
++typedef struct { const void *program; uint32_t layout; SceGxmVertexProgram *vprog; } vglDirectCache; // burnout patch
++GLboolean vglDrawDirect(vglDirectCache *cache, uint32_t layout, GLuint vertex_buffer, GLuint index_buffer, const SceGxmVertexAttribute *attrs, uint16_t stride, GLsizei count, const void *vertex_uniforms, const void *fragment_uniforms); // burnout patch: a draw from GPU buffers without the GL vertex arrays (own GXM path brick); uniforms: the caller's buffers, or NULL for vitaGL's; GL_FALSE: not drawn
++GLboolean vglGetProgramDirect(GLuint prog, const SceGxmProgram **vertex, const SceGxmProgram **fragment, const void **vertex_uniforms, uint32_t *vertex_bytes, const void **fragment_uniforms, uint32_t *fragment_bytes); // burnout patch: GXM programs and default uniform buffers of a program
  
  // Change what kind of vertex buffer objects are considered eligible for scratch memory usage in order to reduce allocation costs. Requires USE_SCRATCH_MEMORY.
  void vglSetupScratchMemory(GLboolean scratch_for_dynamic, GLboolean scratch_for_stream);

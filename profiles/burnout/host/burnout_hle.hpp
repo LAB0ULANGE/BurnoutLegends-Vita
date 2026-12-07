@@ -63,6 +63,9 @@ void set_sixty_fps(bool on) noexcept;
 // Measuring only: with fps60, one step of 1/60 s a frame even when a frame
 // takes longer (the race slows down; shows the cost of a 60-fps frame).
 void set_single_step(bool on) noexcept;
+void loop_probe_steps(std::uint32_t ran);  // measure (loop_probe.txt)
+void loop_probe_mark(std::uint32_t address);  // measure (patch_loop_marks.py builds)
+void loop_probe_target(std::uint32_t site, std::uint32_t target);
 [[nodiscard]] bool single_step() noexcept;
 
 // Plain saves of an older build (under old_root) rewritten in the PSP format

@@ -103,6 +103,13 @@ void signature_recorded(psprecomp::GuestMemory &memory, std::uint32_t profile, i
 // Car select opens: the Heavyweight class offered (1) or not (0), from the
 // mode's flags (tools/patch_cars.py).
 std::uint32_t heavy_class(psprecomp::GuestMemory &memory, std::uint32_t heavy, std::uint32_t special, std::uint32_t mode);
+// Single Event > Race > SELECT OPTIONS just built: adds the LAPS row (1-9).
+void race_options_built(psprecomp::GuestMemory &memory, std::uint32_t menu, std::uint32_t builder, std::uint32_t widget);
+// Once after race_options_built: the widget's setter is to be called for the LAPS row.
+bool race_laps_row_pending();
+// The LAPS row's value (1-9): the player's choice, kept in unlocks.bin by the host.
+int laps();
+void set_laps(int laps);
 
 // Whether picture slot n is on screen yet (captions wait for it); unset: always.
 void set_picture_ready(std::function<bool(int)> ready);

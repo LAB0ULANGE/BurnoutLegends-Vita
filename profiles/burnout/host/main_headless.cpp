@@ -328,6 +328,8 @@ void write_block_counts() {
 } // namespace
 
 int main(int argc, char **argv) {
+    if (const char *mp3 = std::getenv("PSPRECOMP_BURNOUT_MUSIC_SELFTEST")) return burnout::music::selftest(mp3);
+
     try {
         Cli cli = parse(argc, argv);
         if (!cli.script.empty()) cli.bench.script.load(cli.script);

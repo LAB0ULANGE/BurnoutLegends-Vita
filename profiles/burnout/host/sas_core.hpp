@@ -33,6 +33,13 @@ void key_off(int voice);
 // Renders one grain of interleaved stereo samples (in state-only mode, only
 // advances the voices: `out` is left alone).
 void mix(std::int16_t *out);
+// gxm19: the same grain in steps, so that the caller can lock per voice
+// (the game's SAS calls then wait at most for one voice, not a whole grain):
+// mix_begin, mix_one(i) for i < voice_count(), mix_end(out). Same samples.
+void mix_begin();
+void mix_one(int voice);
+void mix_end(std::int16_t *out);
+[[nodiscard]] int voice_count() noexcept;
 
 // For the calling thread: work on the shadow bank of voices and keep only
 // their state (envelope, sample position, end), or on the bank that is mixed

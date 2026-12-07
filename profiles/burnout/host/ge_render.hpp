@@ -64,6 +64,7 @@ void account_scan(double ms) noexcept;
 // Waits until everything queued has been drawn. Called before guest memory
 // goes away: the GL thread reads vertices from it.
 void finish();
+std::uint64_t flip_count();
 
 // A run of `count` plain (non control-flow) commands, read in place.
 void ge_commands(psprecomp::GuestMemory &memory, const std::uint8_t *words, std::uint32_t count, std::uint32_t base,
@@ -92,8 +93,16 @@ bool ge_cached_call(const psprecomp::GuestMemory &memory, std::uint32_t target, 
 // stall, and no transfer goes into RAM); only then may a peek say "done".
 // `end` (when given): the list then lies in [pc, *end) (no jump out of that
 // span, at most 1 MiB), else 0.
+// tex114: with `copy` (capacity bytes), the list's buffer [pc, *end) is
+// copied there during the same walk (command words as they are read, the
+// data a JUMP skips in one block); *copied tells whether the copy is whole.
+// tex116: with `holes`, the unused tails of the data blocks the list jumps
+// over (past the last vertex or index pointer into the block plus `margin`
+// bytes), as ascending [from, to) pairs: they need no copy.
+std::string prepass_probe_report();  // gxm119: what the prepass is made of (measure)
 bool early_transfers(const psprecomp::GuestMemory &memory, std::uint32_t pc, std::uint32_t stall, std::uint32_t base,
-                     std::uint32_t offset, std::uint32_t *end = nullptr);
+                     std::uint32_t offset, std::uint32_t *end = nullptr, std::uint8_t *copy = nullptr, std::size_t capacity = 0u,
+                     bool *copied = nullptr, std::vector<std::uint32_t> *holes = nullptr, std::uint32_t margin = 0u);
 // sceDisplaySetFrameBuf: the frame at `address` is about to be shown.
 void frame_buffer_set(const psprecomp::GuestMemory &memory, std::uint32_t address, std::uint32_t stride,
                       std::uint32_t format, std::uint64_t vblank);

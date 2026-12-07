@@ -17,17 +17,22 @@
 #include <sys/stat.h>
 #include <chrono>
 #include "burnout_hle.hpp"
+#if defined(BURNOUT_SND_UNITS)
+#include "snd_runtime.hpp"
+#endif
 #include "audio_out.hpp"
 #include "burnout_bench.hpp"
 #include "music.hpp"
 #include "trax.hpp"
 #include "sas_core.hpp"
 #include "sas_worker.hpp"
+#include "system_core.hpp"
 
 #include "workload_stats.hpp"
 #include "perf_counters.hpp"
 #if defined(BURNOUT_GE_RENDER)
 #include "ge_gl.hpp"
+#include "car_records.hpp"  // gxm29: car_bones_precompute
 #include "ge_render.hpp"
 #include "thread_sync.hpp"
 #if defined(__vita__)
@@ -59,6 +64,13 @@
 #if defined(BURNOUT_VITA_PROFILE)
 extern "C" volatile std::uint32_t psprecomp_profile_label;
 #endif
+
+namespace burnout::skid {
+void join();  // skid_native.cpp: the vertices made on another core
+}
+namespace burnout::particles {
+void join();  // particles_native.cpp: the particles made on another core
+}
 
 namespace burnout {
 namespace {
@@ -387,15 +399,69 @@ struct HleTime {
 };
 std::map<std::uint32_t, HleTime> g_hle_times;
 bool in_interrupt_slice();
+// gxm118 (measure): the game's SND thread (0x08A73C20, core 0) cut at its
+// imports: for each import, the guest code that ran before it since the
+// previous one (or since the thread was switched in) and the import itself,
+// up to the switch when it blocks. Vita snd_probe.txt, PC
+// PSPRECOMP_BURNOUT_SND_PROBE=1. Reported by thread_time_report.
+struct SndSegment {
+    double guest_ms{}, hle_ms{};
+    std::uint32_t calls{};
+};
+std::map<std::uint32_t, SndSegment> g_snd_segments;
+struct SndProbe {
+    double last_end{}, pending_started{};
+    std::uint32_t pending_nid{};
+} g_snd_probe;
+bool snd_probe_wanted() {
+    static const bool on = [] {
+#if defined(__vita__)
+        std::FILE *f = std::fopen("ux0:data/burnout/snd_probe.txt", "rb");
+        if (f != nullptr) std::fclose(f);
+        return f != nullptr;
+#else
+        const char *v = std::getenv("PSPRECOMP_BURNOUT_SND_PROBE");
+        return v != nullptr && std::atoi(v) != 0;
+#endif
+    }();
+    return on;
+}
+bool snd_probe_current();   // the running guest thread is SND, outside interrupts
+double snd_probe_slice_started();
 #endif
 
+bool snd_closure_wanted();
+int snd_closure_kind();
 void reg(Runtime &rt, const char *library, std::uint32_t nid, Runtime::HleFunction function) {
     k.implemented.emplace(library, nid);
+    if (snd_closure_wanted()) {  // measure: the imports the SND thread calls, each said once (stub address, ra)
+        function = [nid, library, inner = std::move(function)](Runtime &r, AllegrexContext &ctx) {
+            static std::set<std::uint64_t> seen;
+            if (snd_closure_kind() == 0 && seen.insert((static_cast<std::uint64_t>(nid) << 32u) | ctx.pc).second)
+                std::fprintf(stderr, "[sndclosure] import %s %08X pc %08X ra %08X a0 %08X a1 %08X\n", library, static_cast<unsigned>(nid),
+                             static_cast<unsigned>(ctx.pc), static_cast<unsigned>(ctx.gpr[31]), static_cast<unsigned>(ctx.gpr[4]),
+                             static_cast<unsigned>(ctx.gpr[5]));
+            inner(r, ctx);
+        };
+    }
 #if defined(PERF_COUNTERS)
     function = [nid, inner = std::move(function)](Runtime &r, AllegrexContext &ctx) {
         const bool interrupt = in_interrupt_slice();
         const double started = host_now_ms();
+        const bool snd = snd_probe_wanted() && snd_probe_current();
+        if (snd) {
+            SndSegment &segment = g_snd_segments[nid];
+            segment.guest_ms += started - std::max(g_snd_probe.last_end, snd_probe_slice_started());
+            ++segment.calls;
+            g_snd_probe.pending_nid = nid;
+            g_snd_probe.pending_started = started;
+        }
         inner(r, ctx);
+        if (snd && g_snd_probe.pending_nid == nid) {  // not switched out (close_slice takes it then)
+            g_snd_probe.last_end = host_now_ms();
+            g_snd_segments[nid].hle_ms += g_snd_probe.last_end - started;
+            g_snd_probe.pending_nid = 0u;
+        }
         HleTime &time = g_hle_times[nid];
         const double ms = host_now_ms() - started;
         time.ms += ms;
@@ -564,7 +630,596 @@ void wake_wait_timeout(Thread &thread) {
     make_ready(thread, kErrorWaitTimeout);
 }
 
+// ---------------------------------------------------------------------------
+// Native SND_SAS (2026-11-24, game sound off core 0, PERF_LOG "Son du jeu en
+// natif"): the game's SND_SAS thread (0x08A738FC) runs as a host thread
+// (Vita: the system core) instead of a guest thread on the emulation core.
+// Each grain it does what the game's loop does: the 32 voice slots at
+// 0x08ED7A9C (volume/pitch updates, position count), __sceSasCore into the
+// game's double buffer, output on the game's channel 1. The SAS state then
+// has one owner: every SAS call of the game (setters, end flags, envelope
+// heights) takes g_snd_sas_mutex and works on the voices being mixed, as on
+// the PSP where SND_SAS (priority 17) preempts the game at any point.
+// Grains are paced by the emulation's time (published at each process_time).
+// Vita: on unless ux0:data/burnout/no_native_snd_sas.txt; PC: with
+// PSPRECOMP_BURNOUT_NATIVE_SND_SAS=1.
+namespace snd_native {
+constexpr std::uint32_t kSasThreadEntry = 0x08A738FCu;
+constexpr std::uint32_t kVoiceSlots = 0x08ED7A9Cu;   // 32 x 0x18
+constexpr std::uint32_t kQuit = 0x08ED7A98u;          // the sound threads end when not 0
+constexpr std::uint32_t kBufferIndex = 0x08ED7A90u;   // which of the two grains
+constexpr std::uint32_t kBuffers = 0x08ED7A88u;       // two grain addresses
+constexpr std::uint32_t kSasReady = 0x08BF8D00u;      // the wrapper's "SAS initialised"
+constexpr std::uint32_t kChannelHandles = 0x08BF8CCCu;  // the wrapper's channel table
+// gxm41: the sound lock as a spin lock (the holder, the native SND_SAS
+// thread on another core, keeps it one voice at a time: a few us). The
+// kernel mutex put core 0 to sleep and woke it again at each SAS call that
+// found it taken (SetVolume ~2.6 % of core 0 in the player's race).
+// Vita no_sas_spin.txt: the kernel mutex as before.
+class SoundMutex {
+public:
+    void lock() {
+        if (!spin_) {
+#if defined(__vita__)
+            if (sceKernelTryLockMutex(kernel_.id(), 1) >= 0) return;
+            ++contended_;
+#endif
+            kernel_.lock();
+            return;
+        }
+        if (!flag_.test_and_set(std::memory_order_acquire)) return;
+        ++contended_;
+        std::uint32_t spins = 0u;
+        while (flag_.test_and_set(std::memory_order_acquire)) {
+            if (++spins > 20000u) {
+                // The holder was put aside: let it run. A real sleep: with two
+                // holders on the system core (SND_SAS at priority 70, the
+                // game's SND thread at 72), the first spinning for a lock
+                // the second holds never lets it run again (gxm141 froze the
+                // Vita; host_sleep_ms(0) was no sleep at all).
+                host_sleep_ms(0.05);
+                spins = 0u;
+            }
+        }
+    }
+    void unlock() {
+        if (!spin_) kernel_.unlock();
+        else flag_.clear(std::memory_order_release);
+    }
+    std::uint64_t contended() const { return contended_; }
+    bool spin() const { return spin_; }
+
+private:
+    const bool spin_ = [] {
+#if defined(__vita__)
+        std::FILE *f = std::fopen("ux0:data/burnout/no_sas_spin.txt", "rb");
+        if (f != nullptr) std::fclose(f);
+        return f == nullptr;
+#else
+        return true;
+#endif
+    }();
+    SyncMutex kernel_{"snd_sas"};
+    std::atomic_flag flag_ = ATOMIC_FLAG_INIT;
+    std::uint64_t contended_{};
+};
+SoundMutex g_mutex;
+std::atomic<bool> g_active{false};
+std::atomic<bool> g_stop{false}, g_ended{false};  // the run is over (PC); the thread has left
+std::atomic<std::uint64_t> g_time_us{0u};
+psprecomp::GuestMemory *g_memory{};
+std::atomic<std::uint64_t> g_busy_us{0u}, g_grains{0u};
+
+bool wanted() {
+    static const bool on = [] {
+#if defined(__vita__)
+        std::FILE *f = std::fopen("ux0:data/burnout/no_native_snd_sas.txt", "rb");
+        if (f != nullptr) std::fclose(f);
+        return f == nullptr;
+#else
+        const char *v = std::getenv("PSPRECOMP_BURNOUT_NATIVE_SND_SAS");
+        return v != nullptr && std::atoi(v) != 0;
+#endif
+    }();
+    return on;
+}
+
+// Measure: snd_dump.txt writes what the game's SND thread outputs (its
+// channel, not the SAS grains) to ux0:data/burnout/snd_dump.raw, 150 s at
+// most, each buffer after a header (channel, bytes, emulated time in ms):
+// compared by numbers between the SND thread on the host and in the emulation.
+void output_dump(std::uint32_t channel, const std::uint8_t *data, std::uint32_t bytes) {
+#if defined(__vita__)
+    static std::FILE *dump = [] {
+        std::FILE *f = std::fopen("ux0:data/burnout/snd_dump.txt", "rb");
+        if (f == nullptr) return static_cast<std::FILE *>(nullptr);
+        std::fclose(f);
+        return std::fopen("ux0:data/burnout/snd_dump.raw", "wb");
+    }();
+    static std::uint64_t written = 0u;
+    if (dump == nullptr || data == nullptr) return;
+    const std::uint32_t header[3]{channel, bytes, static_cast<std::uint32_t>(g_time_us.load(std::memory_order_relaxed) / 1000u)};
+    std::fwrite(header, 4u, 3u, dump);
+    std::fwrite(data, 1u, bytes, dump);
+    written += bytes;
+    if (written >= 44100ull * 4u * 150u) {
+        std::fclose(dump);
+        dump = nullptr;
+    }
+#else
+    (void)channel; (void)data; (void)bytes;
+#endif
+}
+
+std::uint32_t load32(std::uint32_t address) { return g_memory->load32(address); }
+std::int32_t load32s(std::uint32_t address) { return static_cast<std::int32_t>(g_memory->load32(address)); }
+float loadf(std::uint32_t address) { return std::bit_cast<float>(g_memory->load32(address)); }
+
+// The game's volume update 0x08A72F70 (same float order: single-precision
+// products left to right, truncated), then its SetVolume. Under g_mutex.
+void voice_volume(std::uint32_t object) {
+    const std::uint32_t b = 0x08ED7388u + object * 0x2Cu;  // pan pair at +0/+4, results at +0x1C..+0x28
+    const std::int32_t voice = load32s(b + 0x18u);
+    if (voice == -1) return;
+    const std::uint32_t owner = load32(0x08ED6CDCu) + object * 0x90u;
+    const std::uint32_t slot = kVoiceSlots + static_cast<std::uint32_t>(voice) * 0x18u;
+    const float level = loadf(owner + 0x48u);
+    const float f5 = level * static_cast<float>(static_cast<std::int8_t>(g_memory->load8(owner + 0x5Fu)));
+    const float b0 = loadf(b), b4 = loadf(b + 4u);
+    constexpr float k3225 = 32.25f;
+    const auto store = [](std::uint32_t at, float value) { g_memory->store32(at, static_cast<std::uint32_t>(static_cast<std::int32_t>(value))); };
+    store(b + 0x1Cu, (f5 * b4) * k3225);
+    store(b + 0x20u, (f5 * b0) * k3225);
+    const float v8 = static_cast<float>(load32s(slot + 8u));
+    store(b + 0x24u, ((level * b4) * v8) * k3225);
+    store(b + 0x28u, ((level * b0) * v8) * k3225);
+    if (load32(slot + 0x14u) != 0u && load32(kSasReady) != 0u)
+        sas::set_volume(voice, load32s(b + 0x1Cu), load32s(b + 0x20u));
+}
+
+// One pass of the game's SND_SAS loop body over the 32 slots. Under g_mutex.
+void voice_pass() {
+    const bool ready = load32(kSasReady) != 0u;
+    for (std::uint32_t i = 0; i < 32u; ++i) {
+        const std::uint32_t p = kVoiceSlots + i * 0x18u;
+        std::int32_t pitch = load32s(p + 0x14u);
+        if (g_memory->load8(p + 3u) != 0u) {
+            if (pitch == 0) {
+                pitch = 1;
+                if (ready) sas::set_volume(static_cast<int>(i), 0, 0);
+            }
+            const std::uint8_t flags = g_memory->load8(p + 3u);
+            if ((flags & 2u) != 0u && load32s(p + 4u) != -1) voice_volume(load32(p + 4u));
+            if (ready) sas::set_pitch(static_cast<int>(i), static_cast<std::uint32_t>(pitch));
+            g_memory->store8(p + 3u, 0u);
+        }
+        std::uint32_t at = load32(p + 0xCu) + static_cast<std::uint32_t>(pitch) * 0x100u;
+        if (load32(p + 0x10u) < at) at = load32(p + 0x10u);
+        g_memory->store32(p + 0xCu, at);
+        const std::int8_t count = static_cast<std::int8_t>(g_memory->load8(p));
+        if (count > 0 && count < 4) g_memory->store8(p, static_cast<std::uint8_t>(count + 1));
+    }
+}
+
+void run() {
+    std::uint64_t next_us = 0u;
+    while (!g_stop.load(std::memory_order_relaxed) && load32(kQuit) == 0u) {
+        const std::uint32_t channel = load32(kChannelHandles + 4u);
+        const std::uint32_t grain = k.sas_grain;
+        if (load32(kSasReady) == 0u || channel >= k.audio.size() || !k.audio[channel].reserved || grain == 0u) {
+            static int told = 0;
+            if (told++ % 50 == 0)
+                std::fprintf(stderr, "[snd] native SND_SAS waiting: sas ready %u, channel %u, grain %u\n", load32(kSasReady), channel, grain);
+            host_sleep_ms(2.0);
+            continue;
+        }
+        // Paced like the guest's blocking output: one grain per its length
+        // of emulated time (scaled by the host queue's pace).
+        const std::uint64_t now = g_time_us.load(std::memory_order_relaxed);
+        if (next_us == 0u || next_us + 200000u < now) next_us = now;  // start, or far behind (a load)
+        if (now < next_us) {
+            host_sleep_ms(1.0);
+            continue;
+        }
+        const double started = host_now_ms();
+        const std::uint32_t index = load32(kBufferIndex) & 1u;
+        const std::uint32_t out = load32(kBuffers + index * 4u);
+        {
+            static int told = 0;
+            if (told++ < 3) std::fprintf(stderr, "[snd] native SND_SAS grain: buffer %08X, channel %u, %u samples, time %llu\n", out, channel, k.audio[channel].samples, static_cast<unsigned long long>(now));
+        }
+        {
+            std::lock_guard lock(g_mutex);
+            voice_pass();
+        }
+        if (out != 0u && (out & 0x3Fu) == 0u && g_memory->contains(out, grain * 4u)) {
+            // gxm19: locked voice by voice (the game's SAS calls on core 0
+            // waited for whole grains). The mix buffer is this thread's.
+            // no_sas_steps.txt: the whole grain under one lock, as before.
+            static const bool steps = [] {
+#if defined(__vita__)
+                std::FILE *f = std::fopen("ux0:data/burnout/no_sas_steps.txt", "rb");
+                if (f != nullptr) std::fclose(f);
+                return f == nullptr;
+#else
+                return true;
+#endif
+            }();
+            auto *samples = reinterpret_cast<std::int16_t *>(g_memory->raw_pointer(out, grain * 4u));
+            if (steps) {
+                sas::mix_begin();
+                for (int i = 0; i < sas::voice_count(); ++i) {
+                    std::lock_guard lock(g_mutex);
+                    sas::mix_one(i);
+                }
+                sas::mix_end(samples);
+            } else {
+                std::lock_guard lock(g_mutex);
+                sas::mix(samples);
+            }
+#if defined(__vita__)
+            // Measure: sas_dump.txt writes the first 240 s of mixed grains
+            // (stereo 16-bit, 44.1 kHz) to ux0:data/burnout/sas_dump.raw, for
+            // checks by numbers (levels, silences, jumps).
+            static std::FILE *dump = [] {
+                std::FILE *f = std::fopen("ux0:data/burnout/sas_dump.txt", "rb");
+                if (f == nullptr) return static_cast<std::FILE *>(nullptr);
+                std::fclose(f);
+                return std::fopen("ux0:data/burnout/sas_dump.raw", "wb");
+            }();
+            static std::uint64_t dumped = 0u;
+            if (dump != nullptr) {
+                std::fwrite(samples, 4u, grain, dump);
+                dumped += grain;
+                if (dumped >= 44100ull * 240u) {
+                    std::fclose(dump);
+                    dump = nullptr;
+                }
+            }
+#endif
+        }
+        if (out != 0u && g_memory->contains(out, grain * 4u)) {
+            const auto &ch = k.audio[channel];
+            audio::submit(channel, reinterpret_cast<const std::int16_t *>(g_memory->raw_pointer(out, ch.samples * (ch.mono ? 2u : 4u))),
+                          ch.samples, !ch.mono, 0x8000u, 0x8000u);
+        }
+        g_memory->store32(kBufferIndex, index ^ 1u);
+        next_us += static_cast<std::uint64_t>(static_cast<double>(k.audio[channel].samples) * 1000000.0 / 44100.0 * audio::pace(channel));
+        g_busy_us.fetch_add(static_cast<std::uint64_t>((host_now_ms() - started) * 1000.0), std::memory_order_relaxed);
+        g_grains.fetch_add(1u, std::memory_order_relaxed);
+    }
+    if (!g_stop) std::fprintf(stderr, "[snd] native SND_SAS ended (the game's quit flag)\n");
+    g_ended = true;
+}
+
+// End of the run: the thread stops before the guest memory goes.
+void stop() {
+    if (!g_active) return;
+    g_stop = true;
+    for (int i = 0; i < 200 && !g_ended; ++i) host_sleep_ms(1.0);
+}
+
+#if defined(__vita__)
+void *thread_main(void *) {
+    const bool system_core = move_to_system_core(SCE_KERNEL_CPU_MASK_USER_2);
+    sceKernelChangeThreadPriority(sceKernelGetThreadId(), 70);
+    core_load::register_current_thread("snd_sas");
+    std::fprintf(stderr, "[snd] native SND_SAS on %s\n", system_core ? "the system core (3)" : "core 2");
+    run();
+    return nullptr;
+}
+#endif
+
+// Emulation thread, at the game's sceKernelStartThread of SND_SAS.
+bool start(psprecomp::GuestMemory &memory) {
+    if (g_active || !wanted() || !audio::enabled()) return false;
+    g_memory = &memory;
+    g_time_us = k.time_us;
+    // One bank of voices: the emulation thread's SAS calls work on it too.
+    sas_worker::drain();
+    sas::set_state_only(false);
+    g_active = true;
+#if defined(__vita__)
+    pthread_t thread;
+    if (pthread_create(&thread, nullptr, thread_main, nullptr) != 0) {
+        g_active = false;
+        return false;
+    }
+    pthread_detach(thread);
+#else
+    std::thread(run).detach();
+#endif
+    std::fprintf(stderr, "[snd] SND_SAS runs natively (no_native_snd_sas.txt turns it off)\n");
+    return true;
+}
+bool active() noexcept { return g_active.load(std::memory_order_relaxed); }
+} // namespace snd_native
+
+#if defined(BURNOUT_SND_UNITS)
+// gxm141: the game's SND thread (0x08A73C20: sequencer of the 40 objects,
+// mixing of the streamed voices, output of its 2 channels; ~0.55 ms a frame
+// of core 0) on a host thread of its own. Its code is a second copy of the
+// translated units it runs (snd_runtime.hpp, make_snd_units.py); its imports
+// are served here without the emulation's scheduler. The sound lock (the
+// game's semaphore, taken ~16 times a frame by the game's thread) is tied to
+// a host lock: held by the emulation's side while the semaphore's count is
+// 0, by this thread between its WaitSema and SignalSema.
+// Needs the native SND_SAS (the SAS calls then lock by themselves).
+// Vita: on unless ux0:data/burnout/no_snd_thread.txt; PC: with
+// PSPRECOMP_BURNOUT_SND_THREAD=1.
+namespace snd_host {
+constexpr std::uint32_t kEntry = 0x08A73C20u;
+constexpr std::uint32_t kStubGetThreadId = 0x08A9EE78u, kStubWaitSema = 0x08A9EEC0u, kStubSignalSema = 0x08A9EEB8u,
+                        kStubDelay = 0x08A9EEA0u, kStubTick = 0x08A9F018u, kStubDataLen = 0x08A9ED70u,
+                        kStubOutputPanned = 0x08A9ED50u, kStubSasEndFlag = 0x08A9ECB8u, kStubSasKeyOff = 0x08A9ED10u;
+// The game's sound semaphore between the two sides. Either side may keep it a
+// long time (the game across a blocking call, a load), so a waiter spins a
+// moment and then sleeps: gxm141 used the SAS spin lock, and this thread
+// (priority 72 on the system core) spinning under a long hold starved the
+// lists thread and the system's own threads; the Vita stopped answering.
+class HoldLock {
+public:
+    void lock() {
+        std::uint32_t spins = 0u;
+        while (flag_.test_and_set(std::memory_order_acquire)) {
+            if (++spins > 2000u) {
+                host_sleep_ms(0.25);
+                sleeps_.fetch_add(1u, std::memory_order_relaxed);
+            }
+        }
+    }
+    void unlock() { flag_.clear(std::memory_order_release); }
+    std::uint64_t sleeps() const { return sleeps_.load(std::memory_order_relaxed); }
+
+private:
+    std::atomic_flag flag_ = ATOMIC_FLAG_INIT;
+    std::atomic<std::uint64_t> sleeps_{0u};
+};
+HoldLock g_lock;
+std::atomic<std::int32_t> g_sema{-1};    // its uid, learnt at this thread's first WaitSema
+std::atomic<int> g_sync{0};              // 1: this thread waits for the emulation's side to take its part (sync), 2: done
+bool g_holding{};                        // this thread, between its WaitSema and SignalSema
+bool g_emulation_holds{};                // emulation thread only
+double g_emulation_since{}, g_emulation_longest_ms{};  // its holds, host time
+std::uint64_t g_emulation_holds_count{}, g_emulation_long_holds{};  // all, and those over 2 ms
+std::atomic<bool> g_active{false}, g_ended{false};
+std::atomic<std::uint64_t> g_busy_us{0u}, g_loops{0u}, g_waited_us{0u};
+psprecomp::Runtime *g_runtime{};
+AllegrexContext g_ctx;
+std::int32_t g_uid{-1};
+
+bool wanted() {
+    static const bool on = [] {
+#if defined(__vita__)
+        // Off unless asked for: gxm141 froze the Vita, gxm143 lost the sound (2026-12-01).
+        std::FILE *f = std::fopen("ux0:data/burnout/snd_thread.txt", "rb");
+        if (f != nullptr) std::fclose(f);
+        return f != nullptr;
+#else
+        const char *v = std::getenv("PSPRECOMP_BURNOUT_SND_THREAD");
+        return v != nullptr && std::atoi(v) != 0;
+#endif
+    }();
+    return on;
+}
+bool stopping() { return snd_native::g_stop.load(std::memory_order_relaxed); }
+
+// Emulation thread, after its WaitSema or SignalSema changed the semaphore's count.
+void emulation_sema_changed(std::int32_t uid, std::int32_t count) {
+    if (uid != g_sema.load(std::memory_order_relaxed)) return;
+    if (count <= 0 && !g_emulation_holds) {
+        const double started = host_now_ms();
+        g_lock.lock();
+        g_waited_us.fetch_add(static_cast<std::uint64_t>((host_now_ms() - started) * 1000.0), std::memory_order_relaxed);
+        g_emulation_holds = true;
+        g_emulation_since = host_now_ms();
+    } else if (count > 0 && g_emulation_holds) {
+        g_emulation_holds = false;
+        const double held = host_now_ms() - g_emulation_since;
+        ++g_emulation_holds_count;
+        if (held > 2.0) ++g_emulation_long_holds;
+        if (held > g_emulation_longest_ms) g_emulation_longest_ms = held;
+        g_lock.unlock();
+    }
+}
+
+// Emulation thread (process_time): the semaphore's uid was just learnt. If the
+// emulation's side holds the semaphore now, it takes the host lock too.
+void sync() {
+    const auto it = k.semaphores.find(g_sema.load(std::memory_order_relaxed));
+    if (it != k.semaphores.end() && it->second.count <= 0 && !g_emulation_holds) {
+        g_lock.lock();
+        g_emulation_holds = true;
+        g_emulation_since = host_now_ms();
+    }
+    g_sync.store(2, std::memory_order_release);
+}
+
+// Waits until the emulation's clock reaches `until_us` (as the guest's blocking calls do).
+bool wait_until(std::uint64_t until_us) {
+    while (snd_native::g_time_us.load(std::memory_order_relaxed) < until_us) {
+        if (stopping()) return false;
+        host_sleep_ms(1.0);
+    }
+    return true;
+}
+
+// One import of the thread (ctx.pc at its stub). False: not one this thread serves.
+bool import(psprecomp::GuestMemory &memory, AllegrexContext &ctx, std::uint64_t &audio_next_us) {
+    const std::uint32_t a0 = ctx.gpr[4], a1 = ctx.gpr[5];
+    std::uint32_t result = 0u;
+    switch (ctx.pc) {
+    case kStubGetThreadId: result = static_cast<std::uint32_t>(g_uid); break;
+    case kStubWaitSema: {
+        std::int32_t expected = -1;
+        if (g_sema.compare_exchange_strong(expected, static_cast<std::int32_t>(a0))) {
+            std::fprintf(stderr, "[snd] SND thread: the sound semaphore is %d\n", static_cast<int>(a0));
+            // The emulation's side may hold the semaphore without the host
+            // lock (taken before the uid was known): it says so first.
+            g_sync.store(1, std::memory_order_release);
+            while (g_sync.load(std::memory_order_acquire) != 2) {
+                if (stopping()) return true;
+                host_sleep_ms(1.0);
+            }
+        } else if (expected != static_cast<std::int32_t>(a0)) return false;
+        g_lock.lock();
+        g_holding = true;
+        break;
+    }
+    case kStubSignalSema:
+        if (static_cast<std::int32_t>(a0) != g_sema.load(std::memory_order_relaxed) || !g_holding) return false;
+        g_holding = false;
+        g_lock.unlock();
+        if ((g_loops.fetch_add(1u, std::memory_order_relaxed) + 1u) % 4096u == 0u)
+            std::fprintf(stderr, "[snd] SND thread: %llu holds, busy %.1f s, the game waited %.1f ms for the lock, %llu sleeps\n",
+                         static_cast<unsigned long long>(g_loops.load(std::memory_order_relaxed)),
+                         static_cast<double>(g_busy_us.load(std::memory_order_relaxed)) / 1.0e6,
+                         static_cast<double>(g_waited_us.load(std::memory_order_relaxed)) / 1.0e3,
+                         static_cast<unsigned long long>(g_lock.sleeps()));
+        break;
+    case kStubDelay:
+        if (!wait_until(snd_native::g_time_us.load(std::memory_order_relaxed) + a0)) return true;
+        break;
+    case kStubTick: {
+        constexpr std::uint64_t kTicks2006 = 63271180800ull * 1000000ull;
+        const std::uint64_t tick = kTicks2006 + snd_native::g_time_us.load(std::memory_order_relaxed);
+        if (a0 != 0u) {
+            memory.store32(a0, static_cast<std::uint32_t>(tick));
+            memory.store32(a0 + 4u, static_cast<std::uint32_t>(tick >> 32u));
+        }
+        break;
+    }
+    case kStubDataLen:
+        if (a0 < k.audio.size()) k.audio[a0].samples = a1;
+        break;
+    case kStubOutputPanned: {
+        if (a0 >= k.audio.size()) { result = 0x80260003u; break; }
+        const auto &ch = k.audio[a0];
+        const std::uint32_t buffer = ctx.gpr[7], bytes = ch.samples * (ch.mono ? 2u : 4u);
+        if (audio::enabled() && buffer != 0u && memory.contains(buffer, bytes)) {
+            audio::submit(a0, reinterpret_cast<const std::int16_t *>(memory.raw_pointer(buffer, bytes)), ch.samples, !ch.mono, a1, ctx.gpr[6]);
+            snd_native::output_dump(a0, memory.raw_pointer(buffer, bytes), bytes);
+        }
+        // Blocking as the guest's call: one buffer per its length of emulated time.
+        const std::uint64_t now = snd_native::g_time_us.load(std::memory_order_relaxed);
+        if (audio_next_us == 0u || audio_next_us + 200000u < now) audio_next_us = now;  // start, or far behind (a load)
+        audio_next_us += static_cast<std::uint64_t>(static_cast<double>(ch.samples) * 1000000.0 / 44100.0 *
+                                                    (audio::enabled() ? audio::pace(a0) : 1.0));
+        if (!wait_until(audio_next_us)) return true;
+        break;
+    }
+    case kStubSasEndFlag: {
+        std::lock_guard lock(snd_native::g_mutex);
+        result = audio::enabled() ? sas::end_flags() : 0xFFFFFFFFu;
+        break;
+    }
+    case kStubSasKeyOff: {
+        std::lock_guard lock(snd_native::g_mutex);
+        sas::key_off(static_cast<int>(a1));
+        break;
+    }
+    default: return false;
+    }
+    ctx.gpr[2] = result;
+    ctx.pc = ctx.gpr[31];
+    return true;
+}
+
+void run() {
+    SndRuntime runtime(*g_runtime);
+    psprecomp::GuestMemory &memory = g_runtime->memory();
+    auto view = memory.aot_fast_view();
+    AllegrexContext &ctx = g_ctx;
+    std::uint64_t audio_next_us = 0u;
+    double busy_started = host_now_ms();
+    while (!stopping() && !runtime.failed() && ctx.pc != kThreadReturnPc) {
+        const std::uint32_t unit = (ctx.pc - SndRuntime::kUnitBase) >> 14u;
+        if (unit < SndRuntime::kUnits && SndRuntime::entries[unit] != nullptr && (ctx.pc < 0x08A9EC00u || ctx.pc >= 0x08A9F400u)) {
+            SndRuntime::entries[unit](runtime, ctx, 0u, view);
+            continue;
+        }
+        const bool blocking = ctx.pc == kStubOutputPanned || ctx.pc == kStubDelay || ctx.pc == kStubWaitSema;
+        if (g_holding && (ctx.pc == kStubOutputPanned || ctx.pc == kStubDelay)) {
+            static int told = 0;
+            if (told++ < 4) std::fprintf(stderr, "[snd] SND thread: blocking call %08X under the sound lock\n", static_cast<unsigned>(ctx.pc));
+        }
+        if (blocking) g_busy_us.fetch_add(static_cast<std::uint64_t>((host_now_ms() - busy_started) * 1000.0), std::memory_order_relaxed);
+        const std::uint32_t pc = ctx.pc;
+        if (!import(memory, ctx, audio_next_us)) {
+            runtime.fail("import or address not served", pc, ctx.gpr[31], "");
+            break;
+        }
+        if (blocking) busy_started = host_now_ms();
+    }
+    std::fprintf(stderr, "[snd] SND thread on the host ended (pc %08X%s)\n", static_cast<unsigned>(ctx.pc), runtime.failed() ? ", failed: no more sequenced sound" : "");
+    if (g_holding) {  // never leave the game's side waiting for a thread that is gone
+        g_holding = false;
+        g_lock.unlock();
+    }
+    g_ended = true;
+}
+
+void stop() {
+    if (!g_active) return;
+    for (int i = 0; i < 300 && !g_ended; ++i) host_sleep_ms(1.0);
+    std::fprintf(stderr, "[snd] SND thread: %llu holds of its own; the game's side held the sound lock %llu times, %llu over 2 ms, longest %.1f ms, waited %.1f ms for it; %llu sleeps\n",
+                 static_cast<unsigned long long>(g_loops.load()), static_cast<unsigned long long>(g_emulation_holds_count),
+                 static_cast<unsigned long long>(g_emulation_long_holds), g_emulation_longest_ms,
+                 static_cast<double>(g_waited_us.load()) / 1.0e3, static_cast<unsigned long long>(g_lock.sleeps()));
+}
+
+#if defined(__vita__)
+void *thread_main(void *) {
+    // snd_thread_core2.txt: on user core 2 (with the GL thread), away from the system core.
+    std::FILE *user_core = std::fopen("ux0:data/burnout/snd_thread_core2.txt", "rb");
+    if (user_core != nullptr) {
+        std::fclose(user_core);
+        sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), SCE_KERNEL_CPU_MASK_USER_2);
+    }
+    const bool system_core = user_core == nullptr && move_to_system_core(SCE_KERNEL_CPU_MASK_USER_2);
+    sceKernelChangeThreadPriority(sceKernelGetThreadId(), 72);
+    core_load::register_current_thread("snd_game");
+    std::fprintf(stderr, "[snd] the game's SND thread on %s\n", system_core ? "the system core (3)" : "core 2");
+    run();
+    return nullptr;
+}
+#endif
+
+// Emulation thread, at the game's sceKernelStartThread of SND: true when the
+// thread runs on the host (its guest thread then stays dormant).
+bool start(psprecomp::Runtime &runtime, const AllegrexContext &ctx, std::int32_t uid) {
+    if (g_active || !wanted() || !snd_native::wanted() || !audio::enabled()) return false;
+    g_runtime = &runtime;
+    g_ctx = ctx;
+    g_uid = uid;
+    g_active = true;
+#if defined(__vita__)
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 512u * 1024u);
+    pthread_t thread;
+    const int made = pthread_create(&thread, &attr, thread_main, nullptr);
+    pthread_attr_destroy(&attr);
+    if (made != 0) {
+        g_active = false;
+        return false;
+    }
+    pthread_detach(thread);
+#else
+    std::thread(run).detach();
+#endif
+    std::fprintf(stderr, "[snd] the game's SND thread runs on a host thread (snd_thread.txt)\n");
+    return true;
+}
+bool active() noexcept { return g_active.load(std::memory_order_relaxed); }
+} // namespace snd_host
+#endif
+
 void process_time(Runtime &rt) {
+    snd_native::g_time_us.store(k.time_us, std::memory_order_relaxed);
+#if defined(BURNOUT_SND_UNITS)
+    if (snd_host::g_sync.load(std::memory_order_acquire) == 1) snd_host::sync();
+#endif
     while (k.next_vblank_us <= k.time_us) {
         ++k.vblanks;
         k.next_vblank_us += kVblankPeriodUs;
@@ -625,7 +1280,15 @@ struct Slice {
 std::uint32_t g_dispatches{};  // thread switches and interrupt entries (thread_time_report)
 #if defined(PERF_COUNTERS)
 bool in_interrupt_slice() { return g_slice.uid == kInterruptSlice; }
+bool snd_probe_current() {
+    if (g_slice.uid < 0 || k.in_interrupt) return false;
+    const auto it = k.threads.find(g_slice.uid);
+    return it != k.threads.end() && it->second.entry == 0x08A73C20u;
+}
+double snd_probe_slice_started() { return g_slice.started; }
 #endif
+
+double g_user_main_ms{};  // host time of user_main's closed slices, in all
 
 void close_slice() {
     if (g_slice.uid == kInterruptSlice) {
@@ -635,8 +1298,168 @@ void close_slice() {
     }
     if (g_slice.uid < 0) return;
     const auto it = k.threads.find(g_slice.uid);
-    if (it != k.threads.end()) it->second.host_ms += host_now_ms() - g_slice.started;
+    if (it != k.threads.end()) {
+        const double ran = host_now_ms() - g_slice.started;
+        it->second.host_ms += ran;
+        if (it->second.name == "user_main") g_user_main_ms += ran;  // never reset (loop probe)
+    }
+#if defined(PERF_COUNTERS)
+    if (g_snd_probe.pending_nid != 0u) {  // gxm118: the SND thread's import that switched it out
+        if (it != k.threads.end() && it->second.entry == 0x08A73C20u) {
+            const double now = host_now_ms();
+            g_snd_segments[g_snd_probe.pending_nid].hle_ms += now - g_snd_probe.pending_started;
+            g_snd_probe.last_end = now;
+        }
+        g_snd_probe.pending_nid = 0u;
+    }
+#endif
     g_slice.uid = -1;
+}
+
+// Measure only (Vita loop_probe.txt, PC PSPRECOMP_BURNOUT_LOOP_PROBE=1): the
+// game's frame on user_main cut in two with the two marks the host already
+// has: the hook after the loop of 1/60 s steps (0x0880F48C,
+// burnout_frame_steps) and the frame's sceDisplayWaitVblankCB. Host time of
+// the thread's own slices (other threads and interrupts left out), by the
+// number of steps the frame ran. Nothing in the game's behaviour changes.
+struct LoopProbe {
+    double frame_cpu{-1.0}, steps_cpu{-1.0};
+    std::uint32_t steps_run{0u};
+    double before_ms[5]{}, after_ms[5]{};
+    std::uint64_t frames[5]{};
+} g_loop_probe;
+bool loop_probe_wanted() {
+    static const bool on = [] {
+#if defined(__vita__)
+        std::FILE *f = std::fopen("ux0:data/burnout/loop_probe.txt", "rb");
+        if (f != nullptr) std::fclose(f);
+        return f != nullptr;
+#else
+        return std::getenv("PSPRECOMP_BURNOUT_LOOP_PROBE") != nullptr;
+#endif
+    }();
+    return on;
+}
+// Host ms user_main has run so far; -1 when another thread is running.
+double loop_probe_cpu() {
+    if (g_slice.uid < 0 || g_slice.uid != k.current) return -1.0;
+    const auto it = k.threads.find(g_slice.uid);
+    if (it == k.threads.end() || it->second.name != "user_main") return -1.0;
+    return g_user_main_ms + (host_now_ms() - g_slice.started);
+}
+// Marks of a measuring build (patch_loop_marks.py: every label of the game's
+// frame function): user_main's own time between two marks in a row, by pair.
+struct LoopSegment {
+    double ms{};
+    std::uint64_t count{};
+};
+std::map<std::uint64_t, LoopSegment> g_loop_segments;
+std::uint32_t g_loop_last_mark{};
+double g_loop_last_cpu{-1.0};
+std::uint64_t g_loop_frames{};
+// Measure (PC, PSPRECOMP_BURNOUT_SND_CLOSURE=1, units marked by
+// patch_loop_marks.py): which labels the game's SND thread (0x08A73C20) runs,
+// which the other threads and the interrupt handlers run, each said once.
+bool snd_closure_wanted() {
+    static const bool on = std::getenv("PSPRECOMP_BURNOUT_SND_CLOSURE") != nullptr;
+    return on;
+}
+int snd_closure_kind() {
+    if (k.in_interrupt) return 2;
+    const auto it = k.threads.find(k.current);
+    return it != k.threads.end() && it->second.entry == 0x08A73C20u ? 0 : 1;
+}
+void snd_closure_note(std::uint32_t address, std::uint32_t target) {
+    static std::map<std::uint64_t, std::uint32_t> seen;
+    static const char *const names[3]{"snd", "other", "interrupt"};
+    const int kind = snd_closure_kind();
+    std::uint32_t &mask = seen[(static_cast<std::uint64_t>(address) << 32u) | target];
+    if ((mask & (1u << kind)) != 0u) return;
+    mask |= 1u << kind;
+    if (target == 0u) std::fprintf(stderr, "[sndclosure] label %08X %s\n", static_cast<unsigned>(address), names[kind]);
+    else std::fprintf(stderr, "[sndclosure] call %08X -> %08X %s\n", static_cast<unsigned>(address), static_cast<unsigned>(target), names[kind]);
+}
+void loop_mark(std::uint32_t address) {
+    if (snd_closure_wanted()) {
+        snd_closure_note(address, 0u);
+        return;
+    }
+    if (!loop_probe_wanted()) return;
+    const double now = loop_probe_cpu();
+    if (now < 0.0) return;
+    if (g_loop_last_cpu >= 0.0) {
+        LoopSegment &segment = g_loop_segments[(static_cast<std::uint64_t>(g_loop_last_mark) << 32u) | address];
+        segment.ms += now - g_loop_last_cpu;
+        ++segment.count;
+    }
+    g_loop_last_mark = address;
+    g_loop_last_cpu = now;
+}
+std::map<std::uint64_t, std::uint64_t> g_loop_targets;  // (site, target) of the marked indirect calls
+void loop_target(std::uint32_t site, std::uint32_t target) {
+    if (snd_closure_wanted()) {
+        snd_closure_note(site, target);
+        return;
+    }
+    if (loop_probe_wanted() && loop_probe_cpu() >= 0.0) ++g_loop_targets[(static_cast<std::uint64_t>(site) << 32u) | target];
+}
+void loop_segments_print() {
+    if (g_loop_segments.empty() || g_loop_frames == 0u) return;
+    for (const auto &[key, count] : g_loop_targets)
+        std::fprintf(stderr, "[looptarget] %08X -> %08X: %.2f a frame\n", static_cast<unsigned>(key >> 32u), static_cast<unsigned>(key),
+                     static_cast<double>(count) / static_cast<double>(g_loop_frames));
+    g_loop_targets.clear();
+    std::vector<std::pair<std::uint64_t, LoopSegment>> all(g_loop_segments.begin(), g_loop_segments.end());
+    std::sort(all.begin(), all.end(), [](const auto &a, const auto &b) { return a.second.ms > b.second.ms; });
+    const double frames = static_cast<double>(g_loop_frames);
+    double total = 0.0;
+    for (const auto &[key, segment] : all) total += segment.ms;
+    std::fprintf(stderr, "[loop] %llu frames, %.2f ms a frame between marks (FFFFFFFF = the vblank wait):\n", static_cast<unsigned long long>(g_loop_frames), total / frames);
+    for (std::size_t i = 0; i < all.size() && i < 28u; ++i)
+        std::fprintf(stderr, "[loop]   %08X -> %08X: %.3f ms a frame, %.2f times\n", static_cast<unsigned>(all[i].first >> 32u), static_cast<unsigned>(all[i].first),
+                     all[i].second.ms / frames, static_cast<double>(all[i].second.count) / frames);
+    g_loop_segments.clear();
+    g_loop_frames = 0u;
+}
+
+void loop_probe_wait() {  // user_main reaches the frame's vblank wait
+    if (!loop_probe_wanted()) return;
+    if (loop_probe_cpu() >= 0.0) {
+        loop_mark(0xFFFFFFFFu);
+        ++g_loop_frames;
+    }
+    const double now = loop_probe_cpu();
+    if (now < 0.0) return;
+    LoopProbe &p = g_loop_probe;
+    if (p.frame_cpu >= 0.0 && p.steps_cpu >= p.frame_cpu && p.steps_run != 0u) {
+        const std::uint32_t i = std::min<std::uint32_t>(p.steps_run, 4u);
+        p.before_ms[i] += p.steps_cpu - p.frame_cpu;
+        p.after_ms[i] += now - p.steps_cpu;
+        ++p.frames[i];
+    }
+    p.frame_cpu = now;
+    p.steps_cpu = -1.0;
+}
+void loop_probe_after_steps(std::uint32_t ran) {  // the step loop of this frame is over
+    if (!loop_probe_wanted()) return;
+    g_loop_probe.steps_cpu = loop_probe_cpu();
+    g_loop_probe.steps_run = ran;
+}
+std::string loop_probe_report() {
+    if (!loop_probe_wanted()) return {};
+    loop_segments_print();
+    std::string out = "; user_main by steps (frames: ms up to the end of the step loop + ms after it):";
+    char item[96];
+    for (std::uint32_t i = 1; i <= 4u; ++i) {
+        LoopProbe &p = g_loop_probe;
+        if (p.frames[i] == 0u) continue;
+        std::snprintf(item, sizeof(item), " %u step%s %llu: %.2f + %.2f", static_cast<unsigned>(i), i == 4u ? "+" : "", static_cast<unsigned long long>(p.frames[i]),
+                      p.before_ms[i] / static_cast<double>(p.frames[i]), p.after_ms[i] / static_cast<double>(p.frames[i]));
+        out += item;
+        p.before_ms[i] = p.after_ms[i] = 0.0;
+        p.frames[i] = 0u;
+    }
+    return out;
 }
 
 // Asynchronous GE front end (see ge_front_start): callbacks it produced become
@@ -730,6 +1553,96 @@ void exit_thread(Runtime &rt, AllegrexContext &ctx, std::uint32_t status, bool r
 std::uint64_t timeout_deadline(Runtime &rt, std::uint32_t timeout_ptr) {
     if (timeout_ptr == 0u) return 0u;
     return k.time_us + std::max<std::uint32_t>(1u, rt.memory().load32(timeout_ptr));
+}
+
+// gxm119 (PC measure, PSPRECOMP_BURNOUT_SND_POINTERS=1): the function
+// pointers the game's SND loop (0x08A73C20) calls through, read at each of
+// its lock calls: the set a native loop would have to cover.
+void snd_pointer_probe(Runtime &r) {
+    static const bool on = [] {
+        const char *v = std::getenv("PSPRECOMP_BURNOUT_SND_POINTERS");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (!on) return;
+    const Thread *self = find_thread(k.current);
+    if (self == nullptr || self->entry != 0x08A73C20u) return;
+    static std::map<std::string, std::uint64_t> seen;
+    static std::uint64_t calls = 0u;
+    auto &m = r.memory();
+    const auto ok = [&](std::uint32_t a) { return a >= 0x08800000u && a < 0x0A000000u - 4u; };
+    const auto l32 = [&](std::uint32_t a) { return ok(a) ? m.load32(a) : 0u; };
+    const auto note = [&](const char *what, std::uint32_t value) {
+        char key[96];
+        std::snprintf(key, sizeof(key), "%s %08X", what, static_cast<unsigned>(value));
+        ++seen[key];
+    };
+    note("hook_6d30", l32(0x08ED6D30u));
+    note("hook_6d34", l32(0x08ED6D34u));
+    note("lock_57a8", l32(0x08BB57A8u));
+    note("unlock_57ac", l32(0x08BB57ACu));
+    note("mixfn_736c", l32(0x08ED736Cu));
+    note("post_7370", l32(0x08ED7370u));
+    note("post_7370_enabled_6d40", l32(0x08ED6D40u) != 0u);
+    note("pre_out_7180", l32(0x08ED7180u));
+    note("stream_mode_7a70", l32(0x08ED7A70u));
+    note("rate_6b2e", m.load16(0x08ED6B2Eu));
+    note("interleave_717a", m.load8(0x08ED717Au));
+    const std::uint32_t tick_fns = m.load8(0x08ED6C72u);
+    note("tick_fn_count", tick_fns);
+    for (std::uint32_t i = 0; i < tick_fns && i < 16u; ++i) note("tick_fn", l32(0x08ED6B08u + 0x174u + i * 4u));
+    note("objects_6c74", m.load16(0x08ED6C74u));
+    const std::uint32_t voices = m.load8(0x08ED7178u), channels = m.load8(0x08ED7179u);
+    note("voices_7178", voices);
+    note("channels_7179", channels);
+    note("aux_57cc", l32(0x08BB57CCu));
+    const std::uint32_t voice_base = l32(0x08ED7368u);
+    std::uint32_t playing = 0u;
+    for (std::uint32_t i = 0; i < voices && i < 64u; ++i) {
+        const std::uint32_t v = voice_base + i * 0x5Cu;
+        if (!ok(v) || m.load8(v) != 2u) continue;
+        ++playing;
+        const std::uint32_t source = l32(v + 0x40u);
+        note("voice_source_vtable", l32(source));
+        {   // gxm119: the chain of upstream sources (each object: its function at +0, the next object at +8)
+            std::uint32_t up = l32(source + 8u);
+            char chain[64] = "voice_chain";
+            for (int d = 0; d < 5 && up != 0u; ++d, up = l32(up + 8u)) {
+                std::snprintf(chain, sizeof(chain), "voice_up%d_fn", d + 1);
+                note(chain, l32(up));
+            }
+            note("voice_rate_1c", l32(source + 0x1Cu) == 0x10000u ? 1u : 0u);
+        }
+    }
+    note("voices_playing", playing);
+    for (std::uint32_t i = 0; i < channels && i < 8u; ++i) {
+        const std::uint32_t c = 0x08ED7170u + i * 4u;
+        const std::uint32_t out = l32(c + 0x120u), filter = l32(c + 0x138u);
+        note("channel_out_fn", l32(out));
+        {
+            std::uint32_t up = l32(out + 8u);
+            char chain[64];
+            for (int d = 0; d < 5 && up != 0u; ++d, up = l32(up + 8u)) {
+                std::snprintf(chain, sizeof(chain), "channel_up%d_fn", d + 1);
+                note(chain, l32(up));
+            }
+        }
+        note("channel_filter", filter);
+        if (filter != 0u) note("channel_filter_fn", l32(filter));
+    }
+    for (std::uint32_t i = 0; i < 16u; ++i) {  // the callback queue (entries stay after the count is reset)
+        const std::uint32_t e = 0x08ED6D64u + i * 8u;
+        const std::uint32_t kind = m.load16(e), index = m.load16(e + 2u);
+        const std::uint32_t object = l32(0x08ED7064u + index * 4u);
+        if (object == 0u) continue;
+        note(kind == 0u ? "queue_fn_5c" : "queue_fn_58", l32(object + (kind == 0u ? 0x5Cu : 0x58u)));
+    }
+    note("queue_count_now", l32(0x08ED6D60u));
+    std::uint32_t node = l32(0x08ED70E4u);
+    for (int i = 0; i < 16 && node != 0u; ++i, node = l32(node)) note("timer_fn", l32(node + 8u));
+    if ((++calls % 2000u) == 0u) {
+        std::fprintf(stderr, "[sndptr] after %llu lock calls:\n", static_cast<unsigned long long>(calls));
+        for (const auto &[key, count] : seen) std::fprintf(stderr, "[sndptr]   %s x%llu\n", key.c_str(), static_cast<unsigned long long>(count));
+    }
 }
 
 // ---------------------------------------------------------------- semaphores / event flags
@@ -1009,6 +1922,7 @@ inline void prefetch_line(const void *address) {
 #endif
 }
 
+
 // ---------------------------------------------------------------- GE
 
 void ge_queue_callback(std::int32_t callback_id, bool finish, std::uint32_t value) {
@@ -1084,8 +1998,18 @@ void ge_scan(Runtime &rt, GeList &list, std::vector<GeEvent> *events = nullptr) 
 #if defined(BURNOUT_GE_RENDER)
             // Inside the front end's copy of the buffer: read the copy, up to its end.
             const gl::GuestShadow &shadow = gl::g_shadow;
-            if (shadow.data != nullptr && pc >= shadow.lo && pc < shadow.hi)
+            if (shadow.data != nullptr && pc >= shadow.lo && pc < shadow.hi) {
                 span = std::min<std::uint64_t>(span, (shadow.hi - pc) / 4u);
+                // gxm46: and up to the next hole (a run ends at the JUMP over
+                // its block; the window must not reach the uncopied tail).
+                for (std::uint32_t h = 0; h < shadow.hole_count; ++h) {
+                    const std::uint32_t from = shadow.holes[2u * h], to = shadow.holes[2u * h + 1u];
+                    if (to <= pc) continue;
+                    if (from > pc) span = std::min<std::uint64_t>(span, (from - pc) / 4u);
+                    break;
+                }
+                if (span == 0u) span = 1u;
+            }
             if (const std::uint8_t *words = gl::shadowed(rt.memory(), pc, static_cast<std::size_t>(span) * 4u)) {
 #else
             if (const std::uint8_t *words = rt.memory().raw_pointer(pc, static_cast<std::size_t>(span) * 4u)) {
@@ -1202,10 +2126,13 @@ struct Request {
     std::int32_t id{};
     GeList list;
     // The list's buffer as it was queued (see gl::GuestShadow); empty: none.
-    std::vector<std::uint8_t> shadow;
+    std::vector<std::uint8_t> shadow;  // kept at 1 MiB or more: shadow_size bytes in use
+    std::uint32_t shadow_size{};
     std::uint32_t shadow_lo{};
+    std::vector<std::uint32_t> holes;  // tex116: not copied, see gl::GuestShadow
     std::uint32_t address{}, stride{}, format{};
     std::uint64_t vblank{};
+    double posted_ms{};  // tex112 measure: when the list was queued
 };
 
 #if defined(BURNOUT_GE_RENDER)
@@ -1218,23 +2145,68 @@ std::vector<GeEvent> g_events;
 std::vector<std::vector<std::uint8_t>> g_shadow_spares;  // under g_mutex: buffers for the next copies
 std::uint64_t g_shadowed_lists{}, g_unshadowed_lists{}, g_shadow_bytes{};
 double g_prepass_ms{}, g_copy_ms{};  // emulation thread: early_transfers' walk, the copy
+std::uint64_t g_fused_copies{};  // tex114: lists copied by the prepass's walk
+std::uint64_t g_sparse_lists{}, g_sparse_bytes{};  // tex116
+std::uint32_t g_sparse_margin{32768u};  // emulation thread
 bool g_busy{};                     // a request is being handled
 std::uint32_t g_queued_flips{};
+// gxm4: requests other than flips queued or being handled (walks, stall
+// updates, copy halves). A list waits for these only: waiting for the whole
+// front end also waited for the flip the game posts just before it (in the
+// same vblank interrupt), i.e. for core 3 to wake, take it and wake core 0
+// back (~1.1-1.7 ms of core 0 a race frame at 60, PERF_LOG 2026-11-24).
+std::uint32_t g_pending_walks{};
 volatile bool g_has_events{};
 std::set<std::int32_t> g_open_lists;     // emulation thread: lists not complete yet
 std::uint32_t g_uncovered_count{};      // lists not covered since the last report
 std::set<std::int32_t> g_uncovered_lists;  // emulation thread: open lists early_transfers did not cover
 std::map<std::int32_t, GeList> g_lists;  // front end thread: lists waiting on a stall address
 double g_wait_ms{};                // emulation thread blocked on the front end
+double g_wait_enqueue_ms{}, g_wait_copy_ms{};  // its parts: before a list is accepted, the copy split's other half
+double g_wait_sync_ms{}, g_wait_flip_ms{};  // gxm88: and in sceGeDrawSync/ListSync, before a flip
+std::atomic<std::uint64_t> g_busy_us{}, g_list_busy_us{};  // gxm88: front end thread time on requests (all, lists)
 volatile std::uint32_t g_cpu_samples[4]{};  // requests handled per core (Vita)
 
 void handle(Request &request, std::vector<GeEvent> &events) {
     Runtime &rt = *g_runtime;
     switch (request.kind) {
     case Request::Kind::List:
-        if (!request.shadow.empty())
-            gl::g_shadow = {request.shadow_lo, request.shadow_lo + static_cast<std::uint32_t>(request.shadow.size()),
-                            request.shadow.data()};
+#if !defined(__vita__)
+        // Research (PSPRECOMP_BURNOUT_COPY_DIFF): what the game changed in
+        // the list's buffer between its queuing (the copy) and this walk.
+        if (static const bool diff = std::getenv("PSPRECOMP_BURNOUT_COPY_DIFF") != nullptr; diff && request.shadow_size != 0u) {
+            static int told = 0;
+            host_sleep_ms(6.0);  // a wider window, as a slower front end would have
+            const std::uint8_t *live = rt.memory().raw_pointer(request.shadow_lo, request.shadow_size);
+            if (live != nullptr && told < 40) {
+                std::uint32_t first = ~0u, last = 0u, changed = 0u, runs = 0u;
+                bool in_run = false;
+                for (std::uint32_t o = 0; o + 4u <= request.shadow_size; o += 4u) {
+                    const std::uint32_t at = request.shadow_lo + o;
+                    bool hole = false;
+                    for (std::size_t k = 0; k + 1u < request.holes.size(); k += 2u)
+                        if (at >= request.holes[k] && at < request.holes[k + 1u]) { hole = true; break; }
+                    const bool differs = !hole && std::memcmp(live + o, request.shadow.data() + o, 4u) != 0;
+                    if (differs) {
+                        first = std::min(first, o);
+                        last = o;
+                        ++changed;
+                        if (!in_run) ++runs;
+                    }
+                    in_run = differs;
+                }
+                if (changed != 0u) {
+                    ++told;
+                    std::fprintf(stderr, "[copydiff] list %d at %08X (%u bytes): %u words changed in %u runs, offsets %u-%u\n", request.id,
+                                 request.shadow_lo, request.shadow_size, changed, runs, first, last);
+                }
+            }
+        }
+#endif
+        gl::car_bones_precompute();  // gxm29: car bones on this core (3)
+        if (request.shadow_size != 0u)
+            gl::g_shadow = {request.shadow_lo, request.shadow_lo + request.shadow_size,
+                            request.shadow.data(), request.holes.data(), static_cast<std::uint32_t>(request.holes.size() / 2u)};
         ge_scan(rt, request.list, &events);
         gl::g_shadow = {};
         if (request.list.done) events.push_back({-1, false, 0u, request.id});
@@ -1265,6 +2237,71 @@ void handle(Request &request, std::vector<GeEvent> &events) {
 }
 
 #if defined(PERF_COUNTERS)
+// tex112 (measure, ux0:data/burnout/rewrite_timing.txt): when the game
+// rewrites a queued list. The front end compares the copy with the live
+// buffer as it starts the walk and as it ends it, with the time since the
+// list was queued: if the first rewrites come late, the copy could be taken
+// off core 0 (on the front end, at once) instead of in the vblank handler.
+struct RewriteTiming {
+    std::uint32_t lists{}, changed_start{}, changed_end{};
+    double bytes_start{}, bytes_end{}, at_start_ms{}, at_end_ms{}, first_page_start{};
+    double min_start_ms{1e9};  // earliest walk start that already saw a change
+    std::uint32_t hist[6]{};   // walk starts by delay: <0.5, <1, <2, <4, <8, more ms
+} g_rewrite_timing;
+std::uint32_t rewritten_bytes(const Request &request) {
+    const std::uint8_t *live = g_runtime->memory().raw_pointer(request.shadow_lo, request.shadow_size);
+    if (live == nullptr) return 0u;
+    std::uint32_t changed = 0u;
+    for (std::size_t i = 0; i + 4u <= request.shadow_size; i += 4u) {
+        std::uint32_t a, b;
+        std::memcpy(&a, request.shadow.data() + i, 4u);
+        std::memcpy(&b, live + i, 4u);
+        changed += a != b ? 4u : 0u;
+    }
+    return changed;
+}
+void rewrite_timing(const Request &request, bool start) {
+    RewriteTiming &t = g_rewrite_timing;
+    const double at = host_now_ms() - request.posted_ms;
+    const std::uint32_t changed = rewritten_bytes(request);
+    if (start) {
+        ++t.lists;
+        t.at_start_ms += at;
+        t.bytes_start += changed;
+        if (changed != 0u) ++t.changed_start, t.min_start_ms = std::min(t.min_start_ms, at);
+        ++t.hist[at < 0.5 ? 0 : at < 1.0 ? 1 : at < 2.0 ? 2 : at < 4.0 ? 3 : at < 8.0 ? 4 : 5];
+        return;
+    }
+    t.at_end_ms += at;
+    t.bytes_end += changed;
+    if (changed != 0u) ++t.changed_end;
+    if (t.lists < 300u) return;
+    char line[400];
+    std::snprintf(line, sizeof(line),
+                  "rewrite timing over %u lists: walk start %.2f ms after queuing (<0.5:%u <1:%u <2:%u <4:%u <8:%u more:%u), "
+                  "rewritten then %u lists (%.1f KiB avg, earliest %.2f ms); walk end %.2f ms, rewritten then %u lists (%.1f KiB avg)",
+                  t.lists, t.at_start_ms / t.lists, t.hist[0], t.hist[1], t.hist[2], t.hist[3], t.hist[4], t.hist[5], t.changed_start,
+                  t.bytes_start / 1024.0 / t.lists, t.changed_start != 0u ? t.min_start_ms : -1.0, t.at_end_ms / t.lists, t.changed_end,
+                  t.bytes_end / 1024.0 / t.lists);
+    perf::note(line);
+    gl::trace(line);
+    t = {};
+    std::snprintf(line, sizeof(line), "walk reads from the copy over 300 lists: %llu reads (%.0f KiB), %llu of them already rewritten in guest memory (%llu bytes differ)",
+                  static_cast<unsigned long long>(gl::g_shadow_check_reads), gl::g_shadow_check_bytes / 1024.0,
+                  static_cast<unsigned long long>(gl::g_shadow_diff_reads), static_cast<unsigned long long>(gl::g_shadow_diff_bytes));
+    gl::trace(line);
+    gl::g_shadow_check_reads = gl::g_shadow_check_bytes = gl::g_shadow_diff_reads = gl::g_shadow_diff_bytes = 0u;
+}
+const bool g_rewrite_timing_on = [] {
+#if defined(__vita__)
+    std::FILE *f = std::fopen("ux0:data/burnout/rewrite_timing.txt", "rb");
+#else
+    std::FILE *f = std::getenv("PSPRECOMP_BURNOUT_REWRITE_TIMING") ? std::fopen("NUL", "rb") : nullptr;
+#endif
+    if (f != nullptr) std::fclose(f);
+    return f != nullptr;
+}();
+
 // Piste 1 (PERF_LOG 2026-11-13): which parts of the list buffer the game has
 // rewritten by the end of the walk, against the copy taken at enqueue. If it
 // is a small, fixed region, only that needs copying on the emulation thread.
@@ -1275,7 +2312,7 @@ void rewrite_census(const Request &request) {
     static std::map<std::uint32_t, std::uint32_t> pages;  // 4 KiB page address -> lists with a change there
     static std::uint32_t lo_min = ~0u, lo_max = 0u;
     const std::uint32_t lo = request.shadow_lo;
-    const std::size_t size = request.shadow.size();
+    const std::size_t size = request.shadow_size;
     const std::uint8_t *live = g_runtime->memory().raw_pointer(lo, static_cast<std::uint32_t>(size));
     if (live == nullptr) return;
     ++lists;
@@ -1320,6 +2357,16 @@ void *thread_main(void *) {
     // Core 2, beside the GL thread (core 1's decode worker is the busier,
     // ~85%), ahead of it in priority: the game may wait for the walk.
     int mask = SCE_KERNEL_CPU_MASK_USER_2, priority = 150;
+    // gxm89: on core 3 it was the lowest there (audio 64, SND_SAS 70, SAS
+    // worker 80, particle and tyre mark workers 100), and the game waits for
+    // its list ends (~1.2 ms a frame, gxm88): 90, below the audio only.
+    // front_prio.txt: the priority it holds (e.g. 150, the old one).
+    priority = 90;
+    if (std::FILE *f = std::fopen("ux0:data/burnout/front_prio.txt", "rb")) {
+        int v = 0;
+        if (std::fscanf(f, "%d", &v) == 1 && v >= 64 && v <= 191) priority = v;
+        std::fclose(f);
+    }
 #if defined(PERF_COUNTERS)
     // Test (2026-11-13): core 2 is the busiest in 60 fps races and the
     // emulation waits ~4.5 ms a frame for this walk; on core 0 the walk fills
@@ -1340,9 +2387,36 @@ void *thread_main(void *) {
                   static_cast<unsigned>(changed), static_cast<unsigned>(sceKernelGetThreadCpuAffinityMask(sceKernelGetThreadId())),
                   sceKernelGetThreadCurrentPriority(), sceKernelGetCpuId());
     gl::trace(line);
+#else
+    core_load::register_current_thread("ge_front");  // PC: PSPRECOMP_PROFILE_THREAD=ge_front
 #endif
     std::vector<GeEvent> events;
+#if defined(__vita__)
+    // Test (2026-11-15): core 2 is full with the native track (GL thread +
+    // this walk, ~5 ms a frame) while core 3 (system core, CapUnlocker) runs
+    // only the audio. ux0:data/burnout/front_core3.txt: on core 3;
+    // front_core3_ab.txt: core 3 and core 2 alternate per 300-frame report.
+    // On core 3 by default since tex92 (60 fps work: core 2 92 -> 72 % in
+    // tex26); no_front_core3.txt keeps it on core 2.
+    int core3 = 1;
+    if (std::FILE *f = std::fopen("ux0:data/burnout/front_core3_ab.txt", "rb")) { std::fclose(f); core3 = 2; }
+    else if (std::FILE *f = std::fopen("ux0:data/burnout/no_front_core3.txt", "rb")) { std::fclose(f); core3 = 0; }
+    int current_mask = mask;
+#endif
     for (;;) {
+#if defined(__vita__)
+        if (core3 != 0) {
+            const bool on3 = core3 == 1 || ((gl::frame_count() / 300u) & 1u) != 0u;
+            const int want = on3 ? 0x80000 : mask;
+            if (want != current_mask) {
+                const int r = sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), want);
+                char line[96];
+                std::snprintf(line, sizeof(line), "GE front end: mask 0x%x (result 0x%x), cpu %d", want, static_cast<unsigned>(r), sceKernelGetCpuId());
+                gl::trace(line);
+                current_mask = want;
+            }
+        }
+#endif
         Request request;
         {
             std::unique_lock lock(g_mutex);
@@ -1364,7 +2438,61 @@ void *thread_main(void *) {
         if (slow_ms > 0 && request.kind == Request::Kind::List)
             std::this_thread::sleep_for(std::chrono::milliseconds(slow_ms));
 #endif
+#if defined(PERF_COUNTERS)
+        const bool timing = g_rewrite_timing_on && request.kind == Request::Kind::List && request.shadow_size != 0u;
+        if (timing) rewrite_timing(request, true);
+        gl::g_shadow_check = timing;
+#endif
+#if defined(PERF_COUNTERS)
+        // 2026-11-24 (core 0 offload): times only, no compare (rewrite_timing
+        // compares every walk read and drops a race to ~20 fps).
+        // ux0:data/burnout/walk_timing.txt.
+        static const bool walk_timing = [] {
+#if defined(__vita__)
+            std::FILE *f = std::fopen("ux0:data/burnout/walk_timing.txt", "rb");
+#else
+            std::FILE *f = std::getenv("PSPRECOMP_BURNOUT_WALK_TIMING") ? std::fopen("NUL", "rb") : nullptr;
+#endif
+            if (f != nullptr) std::fclose(f);
+            return f != nullptr;
+        }();
+        const double handle_started = walk_timing ? host_now_ms() : 0.0;
+#endif
+        const double busy_started = host_now_ms();
         handle(request, events);
+        {
+            const auto took = static_cast<std::uint64_t>((host_now_ms() - busy_started) * 1000.0);
+            g_busy_us.fetch_add(took, std::memory_order_relaxed);
+            if (request.kind == Request::Kind::List) g_list_busy_us.fetch_add(took, std::memory_order_relaxed);
+        }
+#if defined(PERF_COUNTERS)
+        gl::g_shadow_check = false;
+        if (timing) rewrite_timing(request, false);
+        if (walk_timing) {
+            static double list_ms = 0.0, flip_ms = 0.0, start_delay = 0.0, max_list = 0.0, last_post = 0.0, gap = 0.0;
+            static std::uint32_t lists = 0u, flips = 0u;
+            const double took = host_now_ms() - handle_started;
+            if (request.kind == Request::Kind::List) {
+                list_ms += took;
+                max_list = std::max(max_list, took);
+                start_delay += handle_started - request.posted_ms;
+                if (last_post != 0.0) gap += request.posted_ms - last_post;
+                last_post = request.posted_ms;
+                if (++lists == 300u) {
+                    char line[256];
+                    std::snprintf(line, sizeof(line),
+                                  "walk timing over 300 lists: walk %.2f ms avg (max %.1f), started %.2f ms after queuing, lists %.2f ms apart; flips %u, %.2f ms each",
+                                  list_ms / 300.0, max_list, start_delay / 300.0, gap / 299.0, flips, flips != 0u ? flip_ms / flips : 0.0);
+                    gl::trace(line);
+                    list_ms = flip_ms = start_delay = max_list = gap = 0.0;
+                    lists = flips = 0u;
+                }
+            } else if (request.kind == Request::Kind::Flip) {
+                flip_ms += took;
+                ++flips;
+            }
+        }
+#endif
 #if defined(PERF_COUNTERS)
         // (0.0.83-perfc measurement: it re-reads each list on this core.)
         static const bool census = [] {
@@ -1376,11 +2504,12 @@ void *thread_main(void *) {
             if (f != nullptr) std::fclose(f);
             return f != nullptr;
         }();
-        if (census && !request.shadow.empty()) rewrite_census(request);
+        if (census && request.shadow_size != 0u) rewrite_census(request);
 #endif
         std::lock_guard lock(g_mutex);
-        if (!request.shadow.empty() && g_shadow_spares.size() < 3u) g_shadow_spares.push_back(std::move(request.shadow));
+        if (request.shadow.capacity() != 0u && g_shadow_spares.size() < 3u) g_shadow_spares.push_back(std::move(request.shadow));
         if (request.kind == Request::Kind::Flip) --g_queued_flips;
+        else --g_pending_walks;
         g_busy = false;
         if (!events.empty()) {
             g_events.insert(g_events.end(), events.begin(), events.end());
@@ -1394,11 +2523,13 @@ void *thread_main(void *) {
 void post(Request request) {
     std::lock_guard lock(g_mutex);
     if (request.kind == Request::Kind::Flip) ++g_queued_flips;
+    else ++g_pending_walks;
     g_requests.push_back(std::move(request));
     g_cv.notify_all();
 }
 
 bool idle_locked() { return g_requests.empty() && !g_busy; }
+bool walks_done_locked() { return g_pending_walks == 0u; }
 
 // Copy split (PERF_LOG 2026-11-13): the list copy taken at enqueue (~350 KiB,
 // 2.0 ms a race frame on the Vita's core 0) shared with the front end's
@@ -1434,7 +2565,11 @@ bool ge_front_post_list(std::int32_t id, GeList &list) {
     // walk of every earlier list ends before this one is accepted: the game
     // builds a frame while the previous one is walked, never more (gl-47
     // allowed two frames of lag, and lists were rewritten mid-walk).
-    front::wait([] { return front::idle_locked(); });
+    {
+        const double before = front::g_wait_ms;
+        front::wait([] { return front::walks_done_locked(); });
+        front::g_wait_enqueue_ms += front::g_wait_ms - before;
+    }
     bool desynced = gl::records_desynced();
 #if !defined(__vita__)
     // PC test of the fallback: as if the records fell out of step at this vblank.
@@ -1452,33 +2587,75 @@ bool ge_front_post_list(std::int32_t id, GeList &list) {
         return false;
     }
     std::uint32_t end = 0u;
+    front::Request request;
+    {
+        std::lock_guard lock(front::g_mutex);
+        if (!front::g_shadow_spares.empty()) {
+            request.shadow = std::move(front::g_shadow_spares.back());
+            front::g_shadow_spares.pop_back();
+        }
+    }
+    // Buffers keep 1 MiB or more (resized once; their size is not the copy's).
+    if (request.shadow.size() < (1u << 20u)) request.shadow.resize(1u << 20u);
     const double prepass_started = host_now_ms();
-    if (!render::early_transfers(front::g_runtime->memory(), list.pc, list.stall, list.base, list.offset, &end)) {
+    // tex114: the copy made by the prepass's walk itself (one read of the
+    // buffer instead of two). Measured slower on the Vita (walk + copy 2.9 ms
+    // on core 0 against 0.7 + 2.0 with half the copy on core 3: the copy is
+    // bound by memory, not by the second read): off by default. Vita
+    // fused_copy.txt on; PC PSPRECOMP_BURNOUT_FUSED_COPY=1 on.
+    static const int fused_setting = [] {
+#if defined(__vita__)
+        std::FILE *f = std::fopen("ux0:data/burnout/fused_copy.txt", "rb");
+        if (f != nullptr) std::fclose(f);
+        return f != nullptr ? 1 : 0;
+#else
+        const char *v = std::getenv("PSPRECOMP_BURNOUT_FUSED_COPY");
+        return v == nullptr ? 0 : std::atoi(v);
+#endif
+    }();
+    bool fused = false;
+    // tex116: sparse copy, without the unused tails of the list's data
+    // blocks (PC: the walk reads ~120 of ~380 KiB). Vita no_sparse_copy.txt
+    // off; PC PSPRECOMP_BURNOUT_SPARSE_COPY=0 off, PSPRECOMP_BURNOUT_SPARSE_MARGIN bytes.
+    static const int sparse_setting = [] {
+#if defined(__vita__)
+        std::FILE *f = std::fopen("ux0:data/burnout/no_sparse_copy.txt", "rb");
+        if (f != nullptr) std::fclose(f);
+        return f != nullptr ? 0 : 1;
+#else
+        const char *v = std::getenv("PSPRECOMP_BURNOUT_SPARSE_COPY");
+        return v == nullptr ? 1 : std::atoi(v);
+#endif
+    }();
+    // Margin: PC Compact race, 8 KiB left walk reads in the holes, 16 KiB
+    // none; 32 KiB by default, doubled at each report that saw one.
+    static const bool margin_set = [] {
+#if !defined(__vita__)
+        if (const char *v = std::getenv("PSPRECOMP_BURNOUT_SPARSE_MARGIN")) front::g_sparse_margin = static_cast<std::uint32_t>(std::atoi(v));
+#endif
+        return true;
+    }();
+    (void)margin_set;
+    const std::uint32_t sparse_margin = front::g_sparse_margin;
+    if (!render::early_transfers(front::g_runtime->memory(), list.pc, list.stall, list.base, list.offset, &end,
+                                 fused_setting != 0 ? request.shadow.data() : nullptr, request.shadow.size(), &fused,
+                                 sparse_setting != 0 && fused_setting == 0 ? &request.holes : nullptr, sparse_margin)) {
         front::g_uncovered_lists.insert(id);
         ++front::g_uncovered_count;
     }
     const double copy_started = host_now_ms();
     front::g_prepass_ms += copy_started - prepass_started;
     front::g_open_lists.insert(id);
-    front::Request request;
     // The game may rewrite the buffer while the front end walks it (it does
     // on the Vita, never on the PC): the walk reads a copy of [pc, END].
     const std::uint32_t lo = list.pc & 0x0FFFFFFCu;
     const std::uint8_t *live = end > lo ? front::g_runtime->memory().raw_pointer(lo, end - lo) : nullptr;
     if (live != nullptr) {
-        {
-            std::lock_guard lock(front::g_mutex);
-            if (!front::g_shadow_spares.empty()) {
-                request.shadow = std::move(front::g_shadow_spares.back());
-                front::g_shadow_spares.pop_back();
-            }
-        }
         // 0.0.42: assign() through newlib's memcpy took 5.9 ms a flip for
         // ~390 KiB on the Vita. Buffers keep 1 MiB (no reallocation as the
         // size moves) and sceClibMemcpy (the system's NEON copy) does it.
         const std::size_t size = end - lo;
-        if (request.shadow.capacity() < size) request.shadow.reserve(std::max<std::size_t>(size, 1u << 20u));
-        request.shadow.resize(size);
+        if (request.shadow.size() < size) request.shadow.resize(size);
 #if defined(__vita__)
         static const bool timed = [] {
             // Once: what each copy costs here, for the log.
@@ -1498,7 +2675,28 @@ bool ge_front_post_list(std::int32_t id, GeList &list) {
 #else
         const auto copy = [](std::uint8_t *to, const std::uint8_t *from, std::size_t bytes) { std::memcpy(to, from, bytes); };
 #endif
-        if (front::g_copy_split != 0 && size >= (64u << 10u)) {
+        if (fused) {
+            ++front::g_fused_copies;
+#if !defined(__vita__)
+            // PC check (PSPRECOMP_BURNOUT_FUSED_CHECK): the fused copy is the buffer.
+            static const bool check = std::getenv("PSPRECOMP_BURNOUT_FUSED_CHECK") != nullptr;
+            if (check && std::memcmp(request.shadow.data(), live, size) != 0) {
+                static int told = 0;
+                if (told++ < 10) std::fprintf(stderr, "[fused] copy differs from the buffer (%zu bytes)\n", size);
+            }
+#endif
+        } else if (!request.holes.empty()) {
+            // tex116: the parts between the holes.
+            std::uint32_t from = lo;
+            std::size_t copied = 0u;
+            for (std::size_t k = 0; k + 1u < request.holes.size(); k += 2u) {
+                if (request.holes[k] > from) copy(request.shadow.data() + (from - lo), live + (from - lo), request.holes[k] - from), copied += request.holes[k] - from;
+                from = request.holes[k + 1u];
+            }
+            if (end > from) copy(request.shadow.data() + (from - lo), live + (from - lo), end - from), copied += end - from;
+            front::g_sparse_bytes += copied;
+            ++front::g_sparse_lists;
+        } else if (front::g_copy_split != 0 && size >= (64u << 10u)) {
             const std::size_t half = (size / 2u) & ~static_cast<std::size_t>(63u);
             front::Request part;
             part.kind = front::Request::Kind::CopyPart;
@@ -1507,11 +2705,14 @@ bool ge_front_post_list(std::int32_t id, GeList &list) {
             part.copy_size = size - half;
             front::post(std::move(part));
             copy(request.shadow.data(), live, half);
+            const double before = front::g_wait_ms;
             front::wait([] { return front::idle_locked(); });
+            front::g_wait_copy_ms += front::g_wait_ms - before;
         } else {
             copy(request.shadow.data(), live, size);
         }
         request.shadow_lo = lo;
+        request.shadow_size = static_cast<std::uint32_t>(size);
         ++front::g_shadowed_lists;
         front::g_shadow_bytes += end - lo;
     } else {
@@ -1519,6 +2720,7 @@ bool ge_front_post_list(std::int32_t id, GeList &list) {
     }
     front::g_copy_ms += host_now_ms() - copy_started;
     request.kind = front::Request::Kind::List;
+    request.posted_ms = host_now_ms();
     request.id = id;
     request.list = std::move(list);
     front::post(std::move(request));
@@ -1584,7 +2786,9 @@ std::uint32_t ge_front_sync(std::uint32_t mode, std::int32_t list_id) {
         return uncovered && pending() ? 2u : 0u;
     }
     while (pending()) {
+        const double before = front::g_wait_ms;
         front::wait([] { return front::g_has_events || front::idle_locked(); });
+        front::g_wait_sync_ms += front::g_wait_ms - before;
         ge_front_deliver();
     }
     return 0u;
@@ -1596,6 +2800,8 @@ std::uint32_t ge_front_sync(std::uint32_t mode, std::int32_t list_id) {
 }
 
 std::uint32_t ge_enqueue(Runtime &rt, const AllegrexContext &ctx) {
+    ::burnout::skid::join();  // the vertices made on another core are in place
+    ::burnout::particles::join();
     const std::int32_t id = k.next_ge_list++;
     GeList list;
     list.pc = arg(ctx, 0);
@@ -1683,6 +2889,19 @@ void install_threadman(Runtime &rt) {
         thread->ctx.gpr[29] = sp - 0x40u;
         thread->ctx.gpr[31] = kThreadReturnPc;
         thread->ctx.pc = thread->entry;
+        if (thread->entry == snd_native::kSasThreadEntry && snd_native::start(r.memory())) {
+            // The game's SND_SAS runs on the host: its guest thread stays dormant.
+            log_line("SND_SAS (" + std::to_string(arg(ctx, 0)) + ") runs natively");
+            ret(ctx, 0u);
+            return;
+        }
+#if defined(BURNOUT_SND_UNITS)
+        if (thread->entry == snd_host::kEntry && snd_host::start(r, thread->ctx, static_cast<std::int32_t>(arg(ctx, 0)))) {
+            log_line("SND (" + std::to_string(arg(ctx, 0)) + ") runs on a host thread");
+            ret(ctx, 0u);
+            return;
+        }
+#endif
         make_ready(*thread, 0u);
         thread->ctx.gpr[2] = 0u;
         ret(ctx, 0u);
@@ -1771,15 +2990,26 @@ void install_threadman(Runtime &rt) {
         if (it->second.max > 0 && it->second.count + signal > it->second.max) { ret(ctx, kErrorSemaOverflow); return; }
         it->second.count += signal;
         wake_semaphore_waiters(uid);
+#if defined(BURNOUT_SND_UNITS)
+        if (snd_host::active()) snd_host::emulation_sema_changed(uid, it->second.count);
+#endif
         ret(ctx, 0u);
         maybe_preempt(r, ctx);
     });
     reg(rt, lib, 0x4E3A1105u, [](Runtime &r, AllegrexContext &ctx) {  // sceKernelWaitSema
+        snd_pointer_probe(r);
         const auto uid = static_cast<std::int32_t>(arg(ctx, 0));
         const auto it = k.semaphores.find(uid);
         if (it == k.semaphores.end()) { ret(ctx, kErrorUnknownSema); return; }
         const auto need = static_cast<std::int32_t>(arg(ctx, 1));
-        if (it->second.count >= need) { it->second.count -= need; ret(ctx, 0u); return; }
+        if (it->second.count >= need) {
+            it->second.count -= need;
+#if defined(BURNOUT_SND_UNITS)
+            if (snd_host::active()) snd_host::emulation_sema_changed(uid, it->second.count);
+#endif
+            ret(ctx, 0u);
+            return;
+        }
         Thread *self = find_thread(k.current);
         if (self) { self->wait_id = uid; self->wait_a = arg(ctx, 1); self->timeout_ptr = arg(ctx, 2); }
         block_and_switch(r, ctx, WaitKind::Sema, timeout_deadline(r, arg(ctx, 2)));
@@ -2177,7 +3407,9 @@ void install_display_input(Runtime &rt) {
 #if defined(BURNOUT_GE_RENDER)
         if (front::g_enabled) {
             // At most two frames ahead of the front end.
+            const double before = front::g_wait_ms;
             front::wait([] { return front::g_queued_flips < 2u; });
+            front::g_wait_flip_ms += front::g_wait_ms - before;
             front::Request request;
             request.kind = front::Request::Kind::Flip;
             request.address = arg(ctx, 0);
@@ -2199,6 +3431,7 @@ void install_display_input(Runtime &rt) {
         ret(ctx, 0u);
     });
     reg(rt, "sceDisplay", 0x8EB9EC49u, [](Runtime &r, AllegrexContext &ctx) {  // WaitVblankCB
+        loop_probe_wait();
         if (k.observer.on_wait_vblank) k.observer.on_wait_vblank(k.current, k.vblanks);
         if (Thread *self = find_thread(k.current)) self->wait_a = static_cast<std::uint32_t>(k.vblanks + 1u);
         block_and_switch(r, ctx, WaitKind::Vblank);
@@ -2230,6 +3463,8 @@ void install_ge(Runtime &rt) {
     reg(rt, lib, 0xAB49E76Au, [](Runtime &r, AllegrexContext &ctx) { ret(ctx, ge_enqueue(r, ctx)); });
     reg(rt, lib, 0x1C0D95A6u, [](Runtime &r, AllegrexContext &ctx) { ret(ctx, ge_enqueue(r, ctx)); });
     reg(rt, lib, 0xE0D68148u, [](Runtime &r, AllegrexContext &ctx) {  // UpdateStallAddr
+        ::burnout::skid::join();  // the vertices made on another core are in place
+        ::burnout::particles::join();
 #if defined(BURNOUT_GE_RENDER)
         if (front::g_enabled) {
             const auto id = static_cast<std::int32_t>(arg(ctx, 0));
@@ -2292,6 +3527,10 @@ void audio_submit(Runtime &r, std::uint32_t channel, std::uint32_t left, std::ui
         return;
     }
     audio::submit(channel, samples, ch.samples, !ch.mono, left, right);
+    if (k.current >= 0) {
+        const Thread *self = find_thread(k.current);
+        if (self != nullptr && self->entry == 0x08A73C20u) snd_native::output_dump(channel, data, bytes);
+    }
 }
 
 // Virtual time one output call of `channel` lasts: the samples' real length,
@@ -2311,6 +3550,7 @@ void audio_block(Runtime &r, AllegrexContext &ctx, std::uint32_t channel) {
     if (start <= k.time_us) { ret(ctx, 0u); return; }
     block_and_switch(r, ctx, WaitKind::Delay, start);
 }
+
 
 void install_audio(Runtime &rt) {
     constexpr const char *lib = "sceAudio";
@@ -2367,6 +3607,11 @@ void install_audio(Runtime &rt) {
     // emulation thread keeps (sas::set_state_only), so the end flags and
     // envelope heights the game reads after each grain need no wait.
     const auto sas_apply = [](std::function<void()> work) {
+        if (snd_native::active()) {
+            std::lock_guard lock(snd_native::g_mutex);
+            work();
+            return;
+        }
         if (sas_worker::active()) work();
         sas_worker::post_deferred(std::move(work));
     };
@@ -2375,11 +3620,13 @@ void install_audio(Runtime &rt) {
     // voices alone, which saves it real CPU time and keeps the PC validation
     // runs as they were.
     reg(rt, sas, 0x42778A9Fu, [](Runtime &, AllegrexContext &ctx) {  // __sceSasInit(core, grain, voices, mode, rate)
+        std::fprintf(stderr, "[snd] __sceSasInit grain %u voices %u, sound %s\n", arg(ctx, 1), arg(ctx, 2), audio::enabled() ? "on" : "off");
         if (!audio::enabled()) { ret(ctx, 0x80420000u); return; }
         k.sas_grain = std::max<std::uint32_t>(arg(ctx, 1), 64u);
         sas_worker::drain();
+        std::lock_guard lock(snd_native::g_mutex);
         sas::init(k.sas_grain);
-        sas::set_state_only(sas_worker::active());
+        sas::set_state_only(sas_worker::active() && !snd_native::active());
         ret(ctx, 0u);
     });
     reg(rt, sas, 0xA3589D81u, [](Runtime &r, AllegrexContext &ctx) {  // __sceSasCore(core, out)
@@ -2389,7 +3636,10 @@ void install_audio(Runtime &rt) {
             auto *out = reinterpret_cast<std::int16_t *>(r.memory().raw_pointer(arg(ctx, 1), k.sas_grain * 4u));
             g_sas_out = arg(ctx, 1);
             ++g_sas_grains;
-            if (sas_worker::active()) {
+            if (snd_native::active()) {
+                std::lock_guard lock(snd_native::g_mutex);
+                sas::mix(out);
+            } else if (sas_worker::active()) {
                 const double started = host_now_ms();
                 sas::mix(out);  // the shadow voices' state only
                 g_sas_ms += host_now_ms() - started;
@@ -2406,6 +3656,7 @@ void install_audio(Runtime &rt) {
         ret(ctx, 0u);
     });
     reg(rt, sas, 0x68A46B95u, [](Runtime &, AllegrexContext &ctx) {  // GetEndFlag (shadow with a mixer thread)
+        std::lock_guard lock(snd_native::g_mutex);
         ret(ctx, audio::enabled() ? sas::end_flags() : 0xFFFFFFFFu);
     });
     const auto voice = [](const AllegrexContext &ctx) { return static_cast<int>(arg(ctx, 1)); };
@@ -2459,6 +3710,7 @@ void install_audio(Runtime &rt) {
         ret(ctx, 0u);
     });
     reg(rt, sas, 0x74AE582Au, [voice, sas_apply](Runtime &, AllegrexContext &ctx) {  // GetEnvelopeHeight(core, voice)
+        std::lock_guard lock(snd_native::g_mutex);
         ret(ctx, audio::enabled() ? static_cast<std::uint32_t>(sas::envelope_height(voice(ctx))) : 0u);
     });
     // Reverb (RevVON, RevEVOL, RevType, RevParam): not modelled.
@@ -2467,25 +3719,49 @@ void install_audio(Runtime &rt) {
     constexpr const char *atrac = "sceAtrac3plus";
     // Music: with sound on, the RIFF header the game hands over picks a
     // pre-converted track (see music.hpp); otherwise silent frames, as before.
+    //
+    // The game streams each .mus file into the decoder (GetStreamDataInfo /
+    // AddStreamData) with an endless loop count, and moves on to the next
+    // track when its reads reach the file's end. So the stream asks for the
+    // file's bytes at the pace the track plays (a little slower: the end
+    // always comes from our side), and once the track has played through it
+    // stays silent and asks for all that is left, until the game lets it go.
     struct AtracStream {
         std::uint32_t buffer{};
+        std::uint32_t buffer_size{};
         int track{-1};
         std::int32_t loops{};
+        double bytes_per_frame{};  // of the .mus file, per decoded frame
+        double wanted{};           // bytes the stream asks the game for
+        bool ended{};              // played through with an endless count
+        std::uint64_t decoded{};
     };
     std::int32_t *next_atrac = new std::int32_t(0);
     auto *streams = new std::map<std::int32_t, AtracStream>();
+    static const bool atrac_trace = std::getenv("PSPRECOMP_BURNOUT_ATRAC_TRACE") != nullptr;
     reg(rt, atrac, 0x7A20E7AFu, [next_atrac, streams](Runtime &r, AllegrexContext &ctx) {  // SetDataAndGetID(buffer, size)
         workload::atrac_set_data(r.memory(), arg(ctx, 0), arg(ctx, 1));
         const std::int32_t id = (*next_atrac)++ % 6;
         AtracStream &stream = (*streams)[id];
         music::close(stream.track);
-        stream = AtracStream{arg(ctx, 0)};
+        stream = AtracStream{arg(ctx, 0), arg(ctx, 1)};
         if (audio::enabled()) stream.track = music::open(r.memory().raw_pointer(arg(ctx, 0), 8u), 8u);
+        const std::uint32_t file_bytes = r.memory().contains(arg(ctx, 0), 8u) ? r.memory().load32(arg(ctx, 0) + 4u) + 8u : 0u;
+        const std::uint32_t frames = stream.track >= 0 ? music::total_frames(stream.track) : 0u;
+        if (frames != 0u && file_bytes > stream.buffer_size)
+            stream.bytes_per_frame = 0.98 * static_cast<double>(file_bytes - stream.buffer_size) / frames;
+        if (atrac_trace)
+            std::fprintf(stderr, "[atrac] vb=%llu set id=%d buf=%08X size=%u file=%u frames=%u track=%d\n",
+                         static_cast<unsigned long long>(k.vblanks), id, arg(ctx, 0), arg(ctx, 1), file_bytes, frames, stream.track);
         ret(ctx, static_cast<std::uint32_t>(id));
     });
     reg(rt, atrac, 0x61EB33F5u, [streams](Runtime &, AllegrexContext &ctx) {  // ReleaseAtracID
         const auto it = streams->find(static_cast<std::int32_t>(arg(ctx, 0)));
         if (it != streams->end()) {
+            if (atrac_trace)
+                std::fprintf(stderr, "[atrac] vb=%llu release id=%d played=%.1fs ended=%d\n",
+                             static_cast<unsigned long long>(k.vblanks), static_cast<int>(arg(ctx, 0)),
+                             it->second.decoded / 44100.0, it->second.ended ? 1 : 0);
             music::close(it->second.track);
             streams->erase(it);
         }
@@ -2497,9 +3773,24 @@ void install_audio(Runtime &rt) {
         const auto it = streams->find(static_cast<std::int32_t>(arg(ctx, 0)));
         std::uint32_t finished = 0u;
         if (!r.memory().contains(arg(ctx, 1), kSamples * 4u)) {
-        } else if (it != streams->end() && it->second.track >= 0) {
+        } else if (it != streams->end() && it->second.track >= 0 && !it->second.ended) {
+            AtracStream &stream = it->second;
             auto *out = reinterpret_cast<std::int16_t *>(r.memory().raw_pointer(arg(ctx, 1), kSamples * 4u));
-            if (!music::decode(it->second.track, out, kSamples, it->second.loops)) finished = 1u;
+            stream.decoded += kSamples;
+            stream.wanted += stream.bytes_per_frame * kSamples;
+            if (stream.loops < 0) {
+                // Endless count: one pass, the game moves on at its file's end.
+                std::int32_t once = 0;
+                if (!music::decode(stream.track, out, kSamples, once)) {
+                    stream.ended = true;
+                    if (atrac_trace)
+                        std::fprintf(stderr, "[atrac] vb=%llu end id=%d played=%.1fs\n",
+                                     static_cast<unsigned long long>(k.vblanks), static_cast<int>(arg(ctx, 0)),
+                                     stream.decoded / 44100.0);
+                }
+            } else if (!music::decode(stream.track, out, kSamples, stream.loops)) {
+                finished = 1u;
+            }
         } else {
             r.memory().zero(arg(ctx, 1), kSamples * 4u);
         }
@@ -2508,14 +3799,24 @@ void install_audio(Runtime &rt) {
         if (arg(ctx, 4) != 0u) r.memory().store32(arg(ctx, 4), 0xFFFFFFFFu);
         ret(ctx, 0u);
     });
-    reg(rt, atrac, 0x5D268707u, [streams](Runtime &r, AllegrexContext &ctx) {  // GetStreamDataInfo
+    reg(rt, atrac, 0x5D268707u, [streams](Runtime &r, AllegrexContext &ctx) {  // GetStreamDataInfo(id, &write, &writable, &offset)
         const auto it = streams->find(static_cast<std::int32_t>(arg(ctx, 0)));
+        std::uint32_t writable = 0u;
+        if (it != streams->end() && it->second.track >= 0) {
+            const AtracStream &stream = it->second;
+            writable = stream.ended ? stream.buffer_size
+                                    : static_cast<std::uint32_t>(std::min<double>(stream.wanted, stream.buffer_size));
+        }
         if (arg(ctx, 1) != 0u) r.memory().store32(arg(ctx, 1), it == streams->end() ? 0u : it->second.buffer);
-        if (arg(ctx, 2) != 0u) r.memory().store32(arg(ctx, 2), 0u);
+        if (arg(ctx, 2) != 0u) r.memory().store32(arg(ctx, 2), writable);
         if (arg(ctx, 3) != 0u) r.memory().store32(arg(ctx, 3), 0u);
         ret(ctx, 0u);
     });
-    reg_value(rt, atrac, 0x7DB31251u, 0u);  // AddStreamData
+    reg(rt, atrac, 0x7DB31251u, [streams](Runtime &, AllegrexContext &ctx) {  // AddStreamData(id, bytes)
+        const auto it = streams->find(static_cast<std::int32_t>(arg(ctx, 0)));
+        if (it != streams->end()) it->second.wanted = std::max(0.0, it->second.wanted - static_cast<double>(arg(ctx, 1)));
+        ret(ctx, 0u);
+    });
     reg(rt, atrac, 0x868120B5u, [streams](Runtime &, AllegrexContext &ctx) {  // SetLoopNum(id, loops)
         const auto it = streams->find(static_cast<std::int32_t>(arg(ctx, 0)));
         if (it != streams->end()) it->second.loops = static_cast<std::int32_t>(arg(ctx, 1));
@@ -3369,6 +4670,13 @@ bool ge_front_start(psprecomp::Runtime &runtime) {
 #if !defined(__vita__)
     // PC: PSPRECOMP_BURNOUT_COPY_SPLIT=1 (on) or 2 (alternating).
     if (const char *split = std::getenv("PSPRECOMP_BURNOUT_COPY_SPLIT")) ge_front_copy_split(std::atoi(split));
+#else
+    // Vita: copy_split_ab.txt alternates the split at each 300-frame report
+    // (memory traffic measure, 2026-11-19).
+    if (std::FILE *f = std::fopen("ux0:data/burnout/copy_split_ab.txt", "rb")) {
+        std::fclose(f);
+        ge_front_copy_split(2);
+    }
 #endif
     return true;
 #else
@@ -3421,6 +4729,14 @@ std::string thread_time_report(double frames) {
         }
         thread.host_ms = 0.0;
     }
+    if (snd_native::active()) {
+        char item[128];
+        const double busy = static_cast<double>(snd_native::g_busy_us.exchange(0u)) / 1000.0;
+        const double grains = static_cast<double>(snd_native::g_grains.exchange(0u));
+        std::snprintf(item, sizeof(item), "; native SND_SAS %.2f ms (%.1f grains, other core; %s lock, %llu waits)", busy / frames, grains / frames,
+                      snd_native::g_mutex.spin() ? "spin" : "kernel", static_cast<unsigned long long>(snd_native::g_mutex.contended()));
+        report += item;
+    }
     if (sas_worker::active()) g_sas_ms = sas_worker::take_busy_ms();
     if (g_sas_grains != 0u) {
         char item[160];
@@ -3437,15 +4753,19 @@ std::string thread_time_report(double frames) {
         g_sas_ms = 0.0;
         g_sas_grains = 0u;
     }
-    char item[256];
+    char item[512];
     std::snprintf(item, sizeof(item), "; interrupts %.1f, outside threads %.1f; %.0f dispatches", g_interrupt_ms / frames,
                   (now - last_report - accounted) / frames, g_dispatches / frames);
     g_dispatches = 0u;
     report += item;
 #if defined(BURNOUT_GE_RENDER)
     if (front::g_enabled) {
-        std::snprintf(item, sizeof(item), "; waited %.1f for the GE front end (on cores %u/%u/%u/%u, %u lists uncovered)",
-                      front::g_wait_ms / frames, front::g_cpu_samples[0], front::g_cpu_samples[1], front::g_cpu_samples[2],
+        std::snprintf(item, sizeof(item), "; waited %.1f for the GE front end (%.2f before a list, %.2f for the copy's other half, %.2f in sync, %.2f before a flip; front end busy %.2f, lists %.2f; on cores %u/%u/%u/%u, %u lists uncovered)",
+                      front::g_wait_ms / frames, front::g_wait_enqueue_ms / frames, front::g_wait_copy_ms / frames,
+                      front::g_wait_sync_ms / frames, front::g_wait_flip_ms / frames,
+                      static_cast<double>(front::g_busy_us.exchange(0u)) / 1000.0 / frames,
+                      static_cast<double>(front::g_list_busy_us.exchange(0u)) / 1000.0 / frames,
+                      front::g_cpu_samples[0], front::g_cpu_samples[1], front::g_cpu_samples[2],
                       front::g_cpu_samples[3], front::g_uncovered_count);
         front::g_uncovered_count = 0u;
         report += item;
@@ -3454,7 +4774,22 @@ std::string thread_time_report(double frames) {
                       front::g_shadowed_lists != 0u ? front::g_shadow_bytes / 1024.0 / static_cast<double>(front::g_shadowed_lists) : 0.0,
                       static_cast<unsigned long long>(gl::g_shadow_misses),
                       static_cast<unsigned long long>(front::g_unshadowed_lists), front::g_prepass_ms / frames,
-                      front::g_copy_ms / frames, front::g_copy_split != 0 ? "on" : "off");
+                      front::g_copy_ms / frames, front::g_fused_copies != 0u ? "fused" : front::g_copy_split != 0 ? "on" : "off");
+        front::g_fused_copies = 0u;
+        report += item;
+        report += render::prepass_probe_report();
+        report += loop_probe_report();
+        std::snprintf(item, sizeof(item), "; sparse copies %llu (%.0f KiB each), walk reads in holes %llu",
+                      static_cast<unsigned long long>(front::g_sparse_lists),
+                      front::g_sparse_lists != 0u ? front::g_sparse_bytes / 1024.0 / static_cast<double>(front::g_sparse_lists) : 0.0,
+                      static_cast<unsigned long long>(gl::g_shadow_hole_reads));
+        front::g_sparse_lists = front::g_sparse_bytes = 0u;
+        if (gl::g_shadow_hole_reads != 0u && front::g_sparse_margin < (1u << 20u)) {
+            front::g_sparse_margin *= 2u;
+            std::snprintf(item, sizeof(item), "; sparse copy margin raised to %u KiB", front::g_sparse_margin >> 10u);
+            report += item;
+        }
+        gl::g_shadow_hole_reads = 0u;
         if (front::g_copy_split_alternate) front::g_copy_split = front::g_copy_split != 0 ? 0 : 1;
         if (front::g_draw_skip_alternate) {
             report += front::g_draw_skip ? "; draws skipped" : "; draws on";
@@ -3466,7 +4801,7 @@ std::string thread_time_report(double frames) {
         front::g_shadowed_lists = front::g_unshadowed_lists = front::g_shadow_bytes = 0u;
         gl::g_shadow_misses = 0u;
         for (auto &count : front::g_cpu_samples) count = 0u;
-        front::g_wait_ms = 0.0;
+        front::g_wait_ms = front::g_wait_enqueue_ms = front::g_wait_copy_ms = front::g_wait_sync_ms = front::g_wait_flip_ms = 0.0;
     }
 #endif
     for (auto &[handler, time] : g_interrupt_times) {
@@ -3488,6 +4823,21 @@ std::string thread_time_report(double frames) {
             report += item;
         }
         g_hle_times.clear();
+        if (!g_snd_segments.empty()) {
+            // gxm118: ms/flip of guest code before each import of SND, of the import, calls/flip.
+            report += "; SND by import (guest before, import, calls/flip):";
+            double guest = 0.0, hle = 0.0;
+            for (const auto &[nid, segment] : g_snd_segments) {
+                guest += segment.guest_ms;
+                hle += segment.hle_ms;
+                std::snprintf(item, sizeof(item), " %08X %.3f %.3f %.1f", static_cast<unsigned>(nid), segment.guest_ms / frames,
+                              segment.hle_ms / frames, segment.calls / frames);
+                report += item;
+            }
+            std::snprintf(item, sizeof(item), "; SND total guest %.3f, imports %.3f", guest / frames, hle / frames);
+            report += item;
+            g_snd_segments.clear();
+        }
     }
 #endif
     g_interrupt_ms = 0.0;
@@ -3496,6 +4846,10 @@ std::string thread_time_report(double frames) {
 }
 
 void print_hle_summary() {
+    snd_native::stop();
+#if defined(BURNOUT_SND_UNITS)
+    snd_host::stop();
+#endif
     std::cerr << "[hle] virtual time " << k.time_us / 1000u << " ms, vblanks " << k.vblanks
               << ", GE lists " << k.ge_lists_submitted << " (" << k.ge_commands_scanned << " commands scanned)\n";
     for (const auto &[uid, thread] : k.threads) {
@@ -3517,6 +4871,9 @@ namespace {
 bool g_sixty = false;
 bool g_single_step = false;  // measuring: one step a frame whatever the time gone
 }
+void loop_probe_steps(std::uint32_t ran) { loop_probe_after_steps(ran); }
+void loop_probe_mark(std::uint32_t address) { loop_mark(address); }
+void loop_probe_target(std::uint32_t site, std::uint32_t target) { loop_target(site, target); }
 void set_sixty_fps(bool on) noexcept { g_sixty = on; }
 void set_single_step(bool on) noexcept { g_single_step = on; }
 bool single_step() noexcept { return g_single_step; }
@@ -3548,6 +4905,10 @@ std::uint32_t burnout_vblanks_per_frame(psprecomp::GuestMemory &memory, std::uin
 // 0x0880F48C: the steps of 1/60 s the next frame runs (2 in races). At 60
 // frames a second: the vblanks gone since the last frame (1 to 4), so the
 // race keeps its speed when a frame is late.
+// Measuring builds (patch_loop_marks.py).
+void burnout_loop_mark(std::uint32_t address) { burnout::loop_probe_mark(address); }
+void burnout_loop_target(std::uint32_t site, std::uint32_t target) { burnout::loop_probe_target(site, target); }
+
 std::uint32_t burnout_frame_steps(psprecomp::GuestMemory &memory, std::uint32_t steps) {
     static std::uint64_t last = 0u;
     const std::uint64_t now = burnout::vblank_count();
@@ -3555,6 +4916,12 @@ std::uint32_t burnout_frame_steps(psprecomp::GuestMemory &memory, std::uint32_t 
     if (burnout::sixty_fps() && memory.load32(0x08ED6B00u) == 16u && last != 0u)
         chosen = burnout::single_step() ? 1u : static_cast<std::uint32_t>(std::clamp<std::uint64_t>(now - last, 1u, 4u));
     last = now;
+    {
+        // Measure: the frame that just ran its steps ran the count chosen at the last call.
+        static std::uint32_t ran = 0u;
+        burnout::loop_probe_steps(ran);
+        ran = chosen;
+    }
     static std::uint32_t calls = 0u;
     if (++calls % 600u == 1u)
         std::fprintf(stderr, "[fps] vblank %llu: the game's steps %u, run %u\n", static_cast<unsigned long long>(now),

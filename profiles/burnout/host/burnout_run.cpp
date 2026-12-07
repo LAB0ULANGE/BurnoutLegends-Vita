@@ -8,6 +8,7 @@
 #include "perf_counters.hpp"
 #if defined(BURNOUT_GE_RENDER)
 #include "ge_render.hpp"
+#include "ge_gl.hpp"
 #endif
 
 #include "psprecomp/common.hpp"
@@ -99,7 +100,9 @@ BenchResult run_benchmark(const BenchOptions &options) {
     observer.on_wait_vblank = [&](std::int32_t uid, std::uint64_t vblank) { clock.on_wait_vblank(uid, vblank); };
     observer.on_set_frame_buffer = [&](std::uint32_t, std::uint64_t vblank) { clock.on_set_frame_buffer(vblank); };
     observer.controller_buttons = [&](std::uint64_t vblank) {
-        const std::uint32_t buttons = options.script.buttons_at(vblank) | (options.live_buttons ? options.live_buttons() : 0u);
+        std::uint32_t buttons = options.script.buttons_at(vblank) | (options.live_buttons ? options.live_buttons() : 0u);
+        if (options.hold_cross_in_race && race_vblank != 0u && vblank > race_vblank + 1200u) buttons |= 0x4000u;  // PSP_CTRL_CROSS
+        if (options.race_tick && race_vblank != 0u && vblank >= race_vblank) options.race_tick(vblank - race_vblank);
         return options.button_filter ? options.button_filter(buttons) : buttons;
     };
     if (options.live_analog) observer.controller_analog = options.live_analog;
@@ -116,6 +119,7 @@ BenchResult run_benchmark(const BenchOptions &options) {
         }
         if (race_vblank == 0u && key.find(marker) != std::string::npos) {
             race_vblank = vblank;
+            gl::race_opened.store(true, std::memory_order_relaxed);
             std::cerr << "[bench] race data first opened at vblank " << vblank << ": " << path << "\n";
             if (options.measure_start == kAutoMeasureStart)
                 clock.set_window(vblank + options.auto_settle_vblanks, options.measure_vblanks);

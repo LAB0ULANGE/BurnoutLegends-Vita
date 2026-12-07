@@ -1986,10 +1986,16 @@ struct UpdateTiming {
 };
 } // namespace
 
+namespace {
+void laps_tick();  // below (the LAPS row of the Race options)
+std::uint32_t laps_buttons(std::uint32_t buttons);
+}
+
 void update(psprecomp::GuestMemory &memory) {
     trax::update(memory);  // the added EA Trax tracks' texts
     const UpdateTiming timing;
     g_memory = &memory;
+    laps_tick();
     if (!g_hooks.enabled || !g_hooks.filter_count) return;
     // PC tests: PSPRECOMP_BURNOUT_EVERYTHING_WON as the Vita's test builds.
     if (static bool asked = std::getenv("PSPRECOMP_BURNOUT_EVERYTHING_WON") != nullptr; asked && g_strings_inside != 0u) {
@@ -2656,7 +2662,7 @@ std::uint32_t filter_buttons(std::uint32_t buttons) {
     g_swallowed &= buttons;
     g_swallowed |= award_photo_buttons(buttons) & buttons;
     g_swallowed |= consume(buttons) & buttons;
-    return buttons & ~g_swallowed;
+    return buttons & ~g_swallowed & ~laps_buttons(buttons);
 }
 
 void signature_recorded(psprecomp::GuestMemory &memory, std::uint32_t profile, int signature) {
@@ -2697,9 +2703,125 @@ std::uint32_t heavy_class(psprecomp::GuestMemory &memory, std::uint32_t heavy, s
     return ours ? 1u : heavy;
 }
 
+// Single Event > Race > SELECT OPTIONS (built by 0x088B863C, title COURSE;
+// tools/patch_race_laps.py): a fourth row LAPS 1-9 under RIVALS. The game's
+// rows are 24 bytes from menu + 40 (text, index byte, pointer, 0, type byte,
+// flag byte, 0) and their count is the halfword at menu + 38. A type 5 row
+// shows min + index from a {min, max} halfword pair, as RIVALS does (menu +
+// 232). The race's total laps is the word 0x08D5C674 (3; found 2026-11-14:
+// 1 ends the race after one lap, 5 shows LAP 1/5).
+namespace {
+constexpr std::uint32_t kLapsTotal = 0x08D5C674u;
+constexpr std::uint32_t kLapsText = 1332u;             // LAPS / TOURS
+constexpr std::uint32_t kRowBytes = 24u;
+constexpr std::uint32_t kLapsRange = kArena + 0x3000u;  // the LAPS row's {1, 9, word}
+std::uint32_t g_laps_menu{};      // the options menu showing our row, 0 when gone
+std::uint32_t g_laps_widget{};    // its list widget (rows at + 16, value texts at + 0xA4)
+constexpr std::uint32_t kWidgetValueTexts = 0xA4u;  // one text pointer per row
+std::uint32_t g_laps_original{};  // the word before we changed it
+bool g_laps_changed{};
+bool g_laps_setter{};           // the widget's setter still to call for the row
+constexpr std::uint32_t kSingleEventRaceOptions = 0x088D35A4u;  // patch_race_laps.py's builder address
+int g_laps = 3;                   // the player's choice (kept while the game runs)
+
+std::uint32_t laps_row(std::uint32_t menu) { return menu + 40u + 3u * kRowBytes; }
+
+// The screen shown (the screen manager's current one) is the options menu.
+bool laps_screen_shown() { return read32(0x08D77BE0u) == g_laps_menu; }
+
+// Each vblank while the menu is on screen: the row's value text (the widget's
+// text for row 3, as RIVALS' "3") and the race's total.
+void laps_tick() {
+    if (g_laps_menu == 0u) return;
+    const std::uint32_t row = laps_row(g_laps_menu);
+    if (read16(g_laps_menu + 38u) != 4u || read32(row + 8u) != kLapsRange || read8(row + 16u) != 5u ||
+        read32(g_laps_widget + 16u) != g_laps_menu + 40u) {
+        g_laps_menu = 0u;  // menu closed
+        return;
+    }
+    // The race's total, every vblank until the race (the game puts 3 back
+    // after the options: with only the options screen, LAP 1/3).
+    if (!g_laps_changed) g_laps_original = read32(kLapsTotal);
+    g_laps_changed = true;
+    write32(kLapsTotal, static_cast<std::uint32_t>(g_laps));
+    // Another screen on top (car select): the menu stays in memory, our row's
+    // text and index wait (the game's own rows only change on their screen).
+    if (!laps_screen_shown()) return;
+    // Only into the row's own value text: one digit and its terminator (while
+    // the menu closes the pointer can already lead to another text, as the
+    // results' RECORD became RECO1D).
+    if (const std::uint32_t text = read32(g_laps_widget + kWidgetValueTexts + 3u * 4u); guest_pointer(text)) {
+        const std::uint16_t now = read16(text);
+        const auto digit = static_cast<char>(now & 0xFFu);
+        if (digit >= '0' && digit <= '9' && (now >> 8u) == 0u) write16(text, static_cast<std::uint16_t>('0' + g_laps));
+    }
+    if (std::uint8_t *p = g_memory->raw_pointer(row + 4u, 1u)) *p = static_cast<std::uint8_t>(g_laps - 1);
+}
+
+// LEFT/RIGHT on the LAPS row (cursor: menu + 36): ours, 1-9 wrapping as
+// RIVALS does; the game's screen does not know the row.
+std::uint32_t laps_buttons(std::uint32_t buttons) {
+    static std::uint32_t previous = 0u;
+    const std::uint32_t pressed = buttons & ~previous;
+    previous = buttons;
+    // Only on the options screen itself: with the car select on screen the
+    // menu (cursor still on LAPS) stays in memory, and LEFT/RIGHT there
+    // changed the laps instead of the car class (gxm158-159).
+    if (g_laps_menu == 0u || !laps_screen_shown() || read16(g_laps_menu + 36u) != 3u) return 0u;
+    if ((pressed & kRight) != 0u) g_laps = g_laps % 9 + 1;
+    if ((pressed & kLeft) != 0u) g_laps = g_laps == 1 ? 9 : g_laps - 1;
+    return kLeft | kRight;
+}
+} // namespace
+
+void race_options_built(psprecomp::GuestMemory &memory, std::uint32_t menu, std::uint32_t builder, std::uint32_t widget) {
+    g_memory = &memory;
+    g_laps_menu = 0u;
+    g_laps_widget = widget;
+    g_laps_setter = false;
+    if (builder != kSingleEventRaceOptions) return;
+    if (read16(menu + 38u) != 3u || read8(menu + 40u + 2u * kRowBytes + 16u) != 5u) return;  // not the layout we know
+    if (g_strings_inside == 0u) g_strings_inside = read32(menu + 40u);  // REGION's text: inside the game's texts
+    const std::uint32_t text = game_string(kLapsText);
+    if (text == 0u) return;
+    // RIVALS' range at menu + 232: {min, max, then a word the widget needs
+    // (4 there)}. Ours is a copy in our arena: the 8 bytes after RIVALS'
+    // (menu + 240) are the game's, and changing them left TRACK greyed out
+    // on RANDOM after picking a region, the race on a random track (gxm158).
+    const std::uint32_t pair = kLapsRange;
+    write16(pair, 1u);
+    write16(pair + 2u, 9u);
+    write32(pair + 4u, read32(menu + 236u));
+    const std::uint32_t row = laps_row(menu);
+    write32(row, text);
+    if (std::uint8_t *p = memory.raw_pointer(row + 4u, 1u)) *p = static_cast<std::uint8_t>(g_laps - 1);
+    write32(row + 8u, pair);
+    write32(row + 12u, 0u);
+    write32(row + 16u, 5u);  // type 5, flag 0
+    write32(row + 20u, 0u);
+    write16(menu + 38u, 4u);
+    g_laps_menu = menu;
+    g_laps_setter = true;
+}
+
+int laps() { return g_laps; }
+void set_laps(int laps) { g_laps = std::clamp(laps, 1, 9); }
+
+// The widget's setter for the LAPS row, once after the game's own rows.
+bool race_laps_row_pending() {
+    const bool pending = g_laps_setter;
+    g_laps_setter = false;
+    return pending;
+}
+
 std::uint32_t main_menu_rows(psprecomp::GuestMemory &memory, std::uint32_t menu) {
     g_memory = &memory;
     g_main_built = false;
+    // Back in the main menu: the game's own lap count for the other modes.
+    if (g_laps_changed) {
+        write32(kLapsTotal, g_laps_original);
+        g_laps_changed = false;
+    }
     if (!g_hooks.enabled || !g_hooks.filter_count || !g_hooks.enabled() || menu + 16u != kMainList) return kMainRows;
     for (std::uint32_t i = 0; i < kMainRows; ++i)
         if (!guest_pointer(read32(kMainList + 4u + i * 8u)) || !guest_pointer(read32(kMainDescriptions + i * 4u))) return kMainRows;
@@ -2736,6 +2858,14 @@ void burnout_signature_done(psprecomp::GuestMemory &memory, std::uint32_t profil
 
 std::uint32_t burnout_main_menu_rows(psprecomp::GuestMemory &memory, std::uint32_t menu) {
     return burnout::bonus_menu::main_menu_rows(memory, menu);
+}
+
+// Single Event Race options built (tools/patch_race_laps.py): the LAPS row.
+void burnout_race_options_built(psprecomp::GuestMemory &memory, std::uint32_t menu, std::uint32_t builder, std::uint32_t widget) {
+    burnout::bonus_menu::race_options_built(memory, menu, builder, widget);
+}
+bool burnout_race_laps_row_pending(psprecomp::GuestMemory &) {
+    return burnout::bonus_menu::race_laps_row_pending();
 }
 
 // Car select opens (tools/patch_cars.py): whether the Heavyweight class is
